@@ -1,0 +1,8 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+flickr_seen_ids.json
+flickr_settings.json
+flickr_config_live.json
+models/

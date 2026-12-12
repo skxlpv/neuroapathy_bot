@@ -1,0 +1,43 @@
+{
+  "batch_size": 5,
+  "batch_interval_minutes": 15,
+  "rate_limit_pause_seconds": 180,
+  "max_fetch_attempts": 4,
+
+  "primary_topic_weight": 0.65,
+  "primary_topics": [
+    "dreamcore",
+    "avant garde",
+    "aesthetic"
+  ],
+  "similar_topics": [
+    "motion blur",
+    "dreamlike",
+    "optimistic"
+  ],
+
+  "openverse_sources": ["flickr"],
+  "fallback_all_openverse_sources": true,
+  "use_flickr_public_feed": true,
+  "max_search_pages": 12,
+
+  "min_width": 600,
+  "min_height": 450,
+  "orientation": "any",
+
+  "exclude_faces": true,
+  "face_min_score": 0.55,
+  "remember_rejected_faces": true,
+
+  "exclude_words": [
+    "person", "people", "man", "men", "woman", "women", "girl", "boy",
+    "child", "children", "kid", "baby", "face", "portrait", "selfie",
+    "couple", "crowd", "model", "human", "cosplay", "avatar",
+    "stock", "wallpaper", "ai", "midjourney", "render", "3d",
+    "meme", "screenshot", "quote", "text"
+  ],
+
+  "show_credit": false,
+  "caption_text": "𝙣 𝙚 𝙪 𝙧 𝙤 𝙖 𝙥 𝙖 𝙩 𝙝 𝙮",
+  "caption_url": "https://t.me/neuroapathy"
+}
