@@ -12,9 +12,7 @@
       "dreamy landscape",
       "ethereal",
       "overgrown interior",
-      "overgrown greenhouse",
-      "nature reclaiming building",
-      "fantasy landscape"
+      "nature reclaiming building"
     ],
     "analog_film": [
       "35mm film",
@@ -22,12 +20,7 @@
       "light leak",
       "expired film",
       "disposable camera",
-      "double exposure",
-      "lomography",
-      "kodak portra",
-      "cinestill",
-      "pinhole camera",
-      "film diary"
+      "double exposure"
     ],
     "sky_light": [
       "dusk sky",
@@ -41,32 +34,11 @@
       "pastel sky"
     ],
     "nature_details": [
-      "birds flying blur",
-      "butterfly wings",
-      "moth macro",
-      "wet moss",
-      "rock pool",
-      "tide pool",
-      "dunes",
-      "forest fog",
+      "forest",
       "wildflowers",
       "dried flowers"
     ],
-    "gardens_ruins": [
-      "hedge maze",
-      "old park mist",
-      "ruins ivy",
-      "botanical garden",
-      "overgrown garden path",
-      "greenhouse light",
-      "moss covered stones"
-    ],
     "city_windows": [
-      "night car window",
-      "empty street night",
-      "balcony view",
-      "apartment window city",
-      "rainy window",
       "city lights blur",
       "neon reflection"
     ],
@@ -79,26 +51,9 @@
       "optimistic"
     ]
   },
-  "prefer_words": [
-    "analog",
-    "film",
-    "35mm",
-    "grain",
-    "diary",
-    "lomo",
-    "lomography",
-    "disposable",
-    "expired",
-    "pinhole",
-    "kodak",
-    "portra",
-    "cinestill"
-  ],
-  "primary_topic_weight": 0.65,
+  "primary_topic_weight": 0.75,
   "primary_topics": [
-    "dreamcore",
-    "avant garde",
-    "aesthetic"
+    "dreamcore"
   ],
   "similar_topics": [
     "motion blur",

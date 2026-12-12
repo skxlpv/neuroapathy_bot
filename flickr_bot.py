@@ -1,4 +1,3 @@
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import asyncio
 import html
 import json
@@ -10,13 +9,14 @@ import threading
 import time
 from collections import Counter
 from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import requests
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.constants import ChatMemberStatus, ChatType
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, NetworkError, TelegramError, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -65,6 +65,10 @@ HTTP_HEADERS = {"User-Agent": "TelegramWeirdcoreBot/1.0"}
 
 CAPTION_LIMIT = 1024  # Telegram caption limit
 MAX_TELEGRAM_PHOTO_BYTES = 10 * 1024 * 1024
+MAX_UPLOAD_BYTES = 3 * 1024 * 1024  # bigger photos are re-encoded before uploading
+UPLOAD_MAX_SIDE = 2560  # Telegram shrinks photos to this anyway
+# Uploading an album of 5 photos is slow; PTB's default 5 s timeouts are far too short
+SEND_TIMEOUTS = {"read_timeout": 60, "write_timeout": 120, "connect_timeout": 15, "pool_timeout": 15}
 YUNET_INPUT_SIZE = 640
 
 # ---------- access control ----------
@@ -249,38 +253,188 @@ STORE = Store()
 
 # ---------- config ----------
 
-DEFAULT_CONFIG: dict = {
-    "batch_size": 5,
-    "batch_interval_minutes": 5,
-    "rate_limit_pause_seconds": 180,
-    "max_fetch_attempts": 4,
-    "primary_topic_weight": 0.65,
-    "primary_topics": ["weirdcore", "aesthetic", "dreamcore", "liminal"],
-    "similar_topics": [
-        "nostalgia", "surreal", "lo-fi", "vhs aesthetic",
-        "flash photography night", "suburban night", "dreamscape",
+DEFAULT_CONFIG: dict = json.loads(
+    """
+{
+  "batch_size": 5,
+  "batch_interval_minutes": 15,
+  "rate_limit_pause_seconds": 180,
+  "max_fetch_attempts": 4,
+  "queries_per_batch": 2,
+  "query_groups": {
+    "surreal_dreamy": [
+      "surreal photography",
+      "magical realism",
+      "dreamlike",
+      "dreamy landscape",
+      "ethereal",
+      "overgrown interior",
+      "overgrown greenhouse",
+      "nature reclaiming building",
+      "fantasy landscape"
     ],
-    "openverse_sources": ["flickr"],
-    "fallback_all_openverse_sources": True,
-    "use_flickr_public_feed": True,
-    "max_search_pages": 12,
-    "min_width": 500,
-    "min_height": 400,
-    "orientation": "any",
-    "exclude_faces": True,
-    "face_min_score": 0.55,
-    "remember_rejected_faces": True,
-    "exclude_words": [
-        "person", "people", "man", "men", "woman", "women", "girl", "boy",
-        "child", "children", "kid", "baby", "face", "portrait", "selfie",
-        "couple", "crowd", "model", "human", "cosplay", "avatar",
-        "roblox", "minecraft", "second life", "secondlife", "sl", "imvu",
-        "sims", "vrchat", "gmod", "fortnite", "meme", "screenshot",
+    "analog_film": [
+      "35mm film",
+      "film grain",
+      "light leak",
+      "expired film",
+      "disposable camera",
+      "double exposure",
+      "lomography",
+      "kodak portra",
+      "cinestill",
+      "pinhole camera",
+      "film diary"
     ],
-    "show_credit": False,
-    "caption_text": "𝙣 𝙚 𝙪 𝙧 𝙤 𝙖 𝙥 𝙖 𝙩 𝙝 𝙮 (https://t.me/neuroapathy)",
-    "caption_url": "https://t.me/neuroapathy",
+    "sky_light": [
+      "dusk sky",
+      "moody clouds",
+      "sunset city film",
+      "blue hour",
+      "fog morning",
+      "overcast sky grain",
+      "window light",
+      "golden hour film",
+      "pastel sky"
+    ],
+    "nature_details": [
+      "birds flying blur",
+      "butterfly wings",
+      "moth macro",
+      "wet moss",
+      "rock pool",
+      "tide pool",
+      "dunes",
+      "forest fog",
+      "wildflowers",
+      "dried flowers"
+    ],
+    "gardens_ruins": [
+      "hedge maze",
+      "old park mist",
+      "ruins ivy",
+      "botanical garden",
+      "overgrown garden path",
+      "greenhouse light",
+      "moss covered stones"
+    ],
+    "city_windows": [
+      "night car window",
+      "empty street night",
+      "balcony view",
+      "apartment window city",
+      "rainy window",
+      "city lights blur",
+      "neon reflection"
+    ],
+    "signature": [
+      "dreamcore",
+      "avant garde",
+      "aesthetic",
+      "motion blur",
+      "dreamlike",
+      "optimistic"
+    ]
+  },
+  "prefer_words": [
+    "analog",
+    "film",
+    "35mm",
+    "grain",
+    "diary",
+    "lomo",
+    "lomography",
+    "disposable",
+    "expired",
+    "pinhole",
+    "kodak",
+    "portra",
+    "cinestill"
+  ],
+  "primary_topic_weight": 0.65,
+  "primary_topics": [
+    "dreamcore",
+    "avant garde",
+    "aesthetic"
+  ],
+  "similar_topics": [
+    "motion blur",
+    "dreamlike",
+    "optimistic"
+  ],
+  "openverse_sources": [
+    "flickr"
+  ],
+  "fallback_all_openverse_sources": true,
+  "use_flickr_public_feed": true,
+  "max_search_pages": 12,
+  "min_width": 600,
+  "min_height": 450,
+  "orientation": "any",
+  "exclude_faces": true,
+  "face_min_score": 0.55,
+  "remember_rejected_faces": true,
+  "exclude_words": [
+    "person",
+    "people",
+    "man",
+    "men",
+    "woman",
+    "women",
+    "girl",
+    "boy",
+    "child",
+    "children",
+    "kid",
+    "baby",
+    "face",
+    "portrait",
+    "selfie",
+    "couple",
+    "crowd",
+    "model",
+    "human",
+    "cosplay",
+    "avatar",
+    "stock",
+    "stockphoto",
+    "wallpaper",
+    "ai",
+    "midjourney",
+    "render",
+    "3d",
+    "meme",
+    "screenshot",
+    "quote",
+    "text",
+    "wedding",
+    "bride",
+    "fashion",
+    "hdr",
+    "travel",
+    "instagood",
+    "horror",
+    "creepy",
+    "scary",
+    "uncanny",
+    "skull",
+    "skeleton",
+    "gore",
+    "blood",
+    "halloween",
+    "ghost",
+    "zombie",
+    "corpse",
+    "grave",
+    "cemetery",
+    "spider"
+  ],
+  "show_credit": false,
+  "caption_text": "𝙣 𝙚 𝙪 𝙧 𝙤 𝙖 𝙥 𝙖 𝙩 𝙝 𝙮",
+  "caption_url": "https://t.me/neuroapathy"
 }
+"""
+)
 
 # Checked whenever you change the config from the bot (or load it from Redis)
 CHOICES = {"orientation": {"any", "landscape", "portrait", "square"}}
@@ -290,6 +444,7 @@ RANGES = {
     "primary_topic_weight": (0, 1),
     "face_min_score": (0, 1),
     "max_fetch_attempts": (1, 6),
+    "queries_per_batch": (1, 3),
     "max_search_pages": (1, 12),
     "rate_limit_pause_seconds": (5, 3600),
     "min_width": (0, 10000),
@@ -319,10 +474,23 @@ def validate_value(key: str, value, reference):
         if not isinstance(value, list):
             raise ValueError(f"{key} expects a list")
         value = [str(v).strip() for v in value if str(v).strip()]
+    elif isinstance(reference, dict):
+        if not isinstance(value, dict):
+            raise ValueError(f"{key} expects an object like {{\"group\": [\"query\", ...]}}")
+        cleaned = {}
+        for name, queries in value.items():
+            if not isinstance(queries, list):
+                raise ValueError(f"{key}.{name} must be a list of queries")
+            items = [str(q).strip() for q in queries if str(q).strip()]
+            if items:
+                cleaned[str(name).strip()] = items
+        value = cleaned
     elif isinstance(reference, str):
         value = str(value).strip()
     if key in CHOICES and value not in CHOICES[key]:
         raise ValueError(f"{key} must be one of: {', '.join(sorted(CHOICES[key]))}")
+    if key == "caption_url" and value and not value.startswith(("http://", "https://", "tg://")):
+        raise ValueError("caption_url must start with http://, https:// or tg://")
     return value
 
 
@@ -489,6 +657,24 @@ def _pick_topic(config: dict) -> str:
     if similar:
         return random.choice(similar)
     return "weirdcore"
+
+
+def _plan_queries(config: dict) -> list[str]:
+    """One random group per batch, then `queries_per_batch` random queries from it,
+    so a batch feels coherent and the feed as a whole keeps mixing themes."""
+    groups = {k: v for k, v in (config.get("query_groups") or {}).items() if v}
+    if not groups:
+        return [_pick_topic(config)]
+    name = random.choice(list(groups))
+    count = max(1, min(int(config.get("queries_per_batch", 2)), len(groups[name])))
+    queries = random.sample(groups[name], count)
+    log.info("Batch group '%s': %s", name, queries)
+    return queries
+
+
+def _prefer_score(item: dict, words: list[str]) -> int:
+    text = f"{item.get('title', '')} {item.get('tags', '')}".lower()
+    return sum(1 for w in words if re.search(rf"\b{re.escape(w.lower())}\b", text))
 
 
 def _normalize_openverse_item(raw: dict) -> dict:
@@ -710,8 +896,10 @@ def fetch_batch(config: dict, topic_override: str | None = None) -> list[dict]:
     collected: list[dict] = []
     seen_now: set[str] = set()
 
+    plan = [topic_override.strip()] if topic_override else _plan_queries(config)
+
     for attempt in range(max_attempts):
-        topic = topic_override.strip() if topic_override else _pick_topic(config)
+        topic = plan[attempt % len(plan)]
 
         # Mix in Flickr's live keyless feed occasionally, otherwise use Openverse
         if use_flickr_feed and attempt == 0 and random.random() < 0.25:
@@ -741,6 +929,9 @@ def fetch_batch(config: dict, topic_override: str | None = None) -> list[dict]:
             break
 
     random.shuffle(collected)
+    prefer = config.get("prefer_words") or []
+    if prefer:  # amateur/analog signals first; the shuffled order is kept among equals
+        collected.sort(key=lambda it: -_prefer_score(it, prefer))
     if not topic_override and len(collected) > candidate_limit:
         _candidate_buffer = (_candidate_buffer + collected[candidate_limit:])[-60:]
         return collected[:candidate_limit]
@@ -783,38 +974,58 @@ def _download_and_check_item(item: dict, config: dict) -> tuple[bytes | None, st
         return preview_bytes, None
 
 
+def _shrink_for_telegram(data: bytes) -> bytes:
+    """Re-encode big photos (max side 2560 px, JPEG 90). Smaller uploads are much less
+    likely to time out when an album of several photos is sent."""
+    if len(data) <= MAX_UPLOAD_BYTES or not HAS_CV2:
+        return data
+    img = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if img is None or img.size == 0:
+        return data
+    h, w = img.shape[:2]
+    scale = min(1.0, UPLOAD_MAX_SIDE / max(h, w))
+    if scale < 1.0:
+        img = cv2.resize(
+            img,
+            (max(1, round(w * scale)), max(1, round(h * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+    ok, encoded = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    if ok and len(encoded) < len(data):
+        return encoded.tobytes()
+    return data
+
+
 def build_caption(items: list[dict], config: dict) -> str | None:
-    parts: list[str] = []
+    """Caption for the post (the first photo carries it for albums): the signature text
+    (caption_text) linked to caption_url, plus photo credits below it if show_credit is on."""
+    head = ""
+    text = (config.get("caption_text") or "").strip()
+    link = (config.get("caption_url") or "").strip()
+    if text:
+        head = html.escape(text)
+        if link:
+            head = f'<a href="{html.escape(link, quote=True)}">{head}</a>'
 
-    custom_text = (config.get("caption_text") or "").strip()
-    custom_url = (config.get("caption_url") or "").strip()
-    if custom_text:
-        escaped_text = html.escape(custom_text)
-        if custom_url:
-            escaped_url = html.escape(custom_url, quote=True)
-            parts.append(f'<a href="{escaped_url}">{escaped_text}</a>')
-        else:
-            parts.append(escaped_text)
-
+    credit_line = ""
     if config.get("show_credit", False):
+
         def credit(item: dict, with_links: bool) -> str:
             author = html.escape(str(item.get("author") or "Flickr"))
             if with_links and item.get("landing_url"):
                 return f'<a href="{html.escape(item["landing_url"], quote=True)}">{author}</a>'
             return author
 
+        room = CAPTION_LIMIT - len(head) - 1
         for with_links in (True, False):
             names = ", ".join(credit(it, with_links) for it in items)
-            credit_line = f"Photos by {names}"
-            candidate = "\n".join(parts + [credit_line])
-            if len(candidate) <= CAPTION_LIMIT:
-                parts.append(credit_line)
+            candidate = f"Photos by {names}"
+            if len(candidate) <= room:
+                credit_line = candidate
                 break
 
-    if not parts:
-        return None
-    caption = "\n".join(parts)
-    return caption if len(caption) <= CAPTION_LIMIT else parts[0][:CAPTION_LIMIT]
+    caption = "\n".join(part for part in (head, credit_line) if part)
+    return caption or None
 
 
 def _caption_kwargs(caption: str | None) -> dict:
@@ -882,22 +1093,29 @@ async def _post_batch(bot, chat_id, config: dict, topic_override: str | None) ->
         return "empty"
 
     used = [it for it, _ in downloaded]
+    used_ids = [it["id"] for it in used]
     caption = build_caption(used, config)
+    photos = [await asyncio.to_thread(_shrink_for_telegram, data) for _, data in downloaded]
 
-    if len(downloaded) == 1:
-        await bot.send_photo(
-            chat_id=chat_id, photo=downloaded[0][1], **_caption_kwargs(caption)
-        )
-    else:
-        media = [
-            InputMediaPhoto(
-                media=data, **(_caption_kwargs(caption) if i == 0 else {})
+    try:
+        if len(photos) == 1:
+            await bot.send_photo(
+                chat_id=chat_id, photo=photos[0], **_caption_kwargs(caption), **SEND_TIMEOUTS
             )
-            for i, (_, data) in enumerate(downloaded)
-        ]
-        await bot.send_media_group(chat_id=chat_id, media=media)
+        else:
+            media = [
+                InputMediaPhoto(media=data, **(_caption_kwargs(caption) if i == 0 else {}))
+                for i, data in enumerate(photos)
+            ]
+            await bot.send_media_group(chat_id=chat_id, media=media, **SEND_TIMEOUTS)
+    except TimedOut:
+        # Telegram may have received the batch even though its answer didn't arrive in time.
+        # Mark the photos as posted so the same batch can never be sent twice.
+        await asyncio.to_thread(STORE.add_seen, used_ids)
+        log.warning("Timed out while sending - the batch may or may not have arrived")
+        return "timeout"
 
-    await asyncio.to_thread(STORE.add_seen, [it["id"] for it in used])
+    await asyncio.to_thread(STORE.add_seen, used_ids)
     log.info(
         "Posted %d photos (dropped %d with faces, topic=%s)",
         len(used),
@@ -931,6 +1149,8 @@ async def scheduled_batch(context: ContextTypes.DEFAULT_TYPE) -> None:
             log.info("Posting is on but no channel is connected - skipping")
             return
         await post_batch(context.bot, config["_channel_id"], config)
+    except NetworkError as err:  # includes TimedOut
+        log.warning("Network problem while posting (%s) - will retry on the next tick", err)
     except TelegramError as err:
         log.error("Telegram error while posting: %s", err)
         await notify_owner(
@@ -1144,6 +1364,7 @@ async def send_now(bot, config: dict, topic: str | None) -> str:
             else "Rate limit reached, try again soon."
         ),
         "empty": "No usable new photos this time, try again.",
+        "timeout": "Telegram timed out. The batch may still have arrived - check the channel.",
     }.get(status, status)
 
 
@@ -1200,6 +1421,8 @@ HELP_TEXT = (
     "/set primary_topics weirdcore, liminal\n"
     "/add <key> <item> - add to a list, e.g. /add exclude_words selfie\n"
     "/remove <key> <item> - remove from a list\n"
+    "Search queries live in groups: /add query_groups.analog_film pinhole camera, "
+    "/remove query_groups.sky_light blue hour\n"
     "/resetconfig confirm - back to the starting config"
 )
 
@@ -1257,12 +1480,20 @@ async def _edit_list(update: Update, context: ContextTypes.DEFAULT_TYPE, action:
         await update.message.reply_text(f"Usage: /{action} <key> <item>   (see /help)")
         return
     key, item = parts[1], parts[2].strip()
-    if not isinstance(DEFAULT_CONFIG.get(key), list):
-        await update.message.reply_text(f"'{key}' is not a list setting.")
+    # "query_groups.<group>" edits the queries of one group (a new name creates a group)
+    base_key, _, group = key.partition(".")
+    reference = DEFAULT_CONFIG.get(base_key)
+    if group and base_key != "query_groups":
+        await update.message.reply_text("Only query_groups.<group> can be edited that way.")
+        return
+    if not (isinstance(reference, list) or (base_key == "query_groups" and group)):
+        await update.message.reply_text(
+            f"'{key}' is not a list setting. For search queries use query_groups.<group>."
+        )
         return
 
     config = await asyncio.to_thread(load_config)
-    items = list(config[key])
+    items = list(config["query_groups"].get(group, [])) if group else list(config[base_key])
     if action == "add":
         if item in items:
             await update.message.reply_text(f"'{item}' is already in {key}.")
@@ -1274,12 +1505,18 @@ async def _edit_list(update: Update, context: ContextTypes.DEFAULT_TYPE, action:
             return
         items.remove(item)
 
+    change = {base_key: items}
+    if group:
+        groups = dict(config["query_groups"])
+        groups[group] = items
+        change = {"query_groups": groups}
     try:
-        new_config = await asyncio.to_thread(apply_config_changes, {key: items})
+        new_config = await asyncio.to_thread(apply_config_changes, change)
     except ValueError as err:
         await update.message.reply_text(f"Not changed: {err}")
         return
-    await update.message.reply_text(f"{key} now has {len(new_config[key])} items.")
+    count = len(new_config["query_groups"].get(group, [])) if group else len(new_config[base_key])
+    await update.message.reply_text(f"{key} now has {count} items.")
 
 
 async def cmd_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1381,8 +1618,9 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if "not modified" not in str(err).lower():
             raise
 
+
 def _start_health_server() -> None:
-    """Render Free Web Services require listening on $PORT."""
+    """Render web services must listen on $PORT; answers 200 so an uptime pinger can keep it awake."""
     raw_port = os.environ.get("PORT", "").strip()
     if not raw_port:
         return
@@ -1405,6 +1643,7 @@ def _start_health_server() -> None:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     log.info("Health server listening on port %d", port)
 
+
 def main() -> None:
     config = load_config()
     if config.get("exclude_faces", True) and not HAS_CV2:
@@ -1418,7 +1657,15 @@ def main() -> None:
         log.info("Locked to owner %s (any channel the owner adds the bot to)", OWNER_ID)
 
     bot_token = os.environ.get("FLICKR_BOT_TOKEN") or os.environ["BOT_TOKEN"]
-    app = Application.builder().token(bot_token).build()
+    app = (
+        Application.builder()
+        .token(bot_token)
+        .connect_timeout(15)
+        .read_timeout(30)
+        .write_timeout(60)
+        .pool_timeout(15)
+        .build()
+    )
 
     # Everything below is limited to the owner, in a private chat with the bot.
     # Messages from anyone else match no handler and are ignored.
@@ -1445,7 +1692,6 @@ def main() -> None:
 
     schedule_batch_job(app, float(config["batch_interval_minutes"]))
 
-    log.info("Flickr/Openverse bot started (batch every %s min)", config["batch_interval_minutes"])
     _start_health_server()
     log.info("Flickr/Openverse bot started (batch every %s min)", config["batch_interval_minutes"])
     app.run_polling(allowed_updates=["message", "callback_query", "my_chat_member"])
