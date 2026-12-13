@@ -68,8 +68,6 @@ HTTP_HEADERS = {"User-Agent": "TelegramWeirdcoreBot/1.0"}
 
 CAPTION_LIMIT = 1024  # Telegram caption limit
 MAX_TELEGRAM_PHOTO_BYTES = 10 * 1024 * 1024
-MAX_UPLOAD_BYTES = 3 * 1024 * 1024  # bigger photos are re-encoded before uploading
-UPLOAD_MAX_SIDE = 2560  # Telegram shrinks photos to this anyway
 # Uploading an album of 5 photos is slow; PTB's default 5 s timeouts are far too short
 SEND_TIMEOUTS = {"read_timeout": 60, "write_timeout": 120, "connect_timeout": 15, "pool_timeout": 15}
 YUNET_INPUT_SIZE = 640
@@ -1066,28 +1064,6 @@ def _download_and_check_item(item: dict, config: dict) -> tuple[bytes | None, st
         return preview_bytes, None
 
 
-def _shrink_for_telegram(data: bytes) -> bytes:
-    """Re-encode big photos (max side 2560 px, JPEG 90). Smaller uploads are much less
-    likely to time out when an album of several photos is sent."""
-    if len(data) <= MAX_UPLOAD_BYTES or not HAS_CV2:
-        return data
-    img = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
-    if img is None or img.size == 0:
-        return data
-    h, w = img.shape[:2]
-    scale = min(1.0, UPLOAD_MAX_SIDE / max(h, w))
-    if scale < 1.0:
-        img = cv2.resize(
-            img,
-            (max(1, round(w * scale)), max(1, round(h * scale))),
-            interpolation=cv2.INTER_AREA,
-        )
-    ok, encoded = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])
-    if ok and len(encoded) < len(data):
-        return encoded.tobytes()
-    return data
-
-
 def build_caption(items: list[dict], config: dict) -> str | None:
     """Caption for the post (the first photo carries it for albums): the signature text
     (caption_text) linked to caption_url, plus photo credits below it if show_credit is on."""
@@ -1209,7 +1185,7 @@ async def _post_batch(bot, chat_id, config: dict, topic_override: str | None) ->
     used_items = [it for it, _ in downloaded]
     used_ids = [it["id"] for it in used_items]
     caption = build_caption(used_items, config)
-    photos = [await asyncio.to_thread(_shrink_for_telegram, data) for _, data in downloaded]
+    photos = [data for _, data in downloaded]
 
     try:
         if len(photos) == 1:
