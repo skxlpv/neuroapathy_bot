@@ -910,7 +910,7 @@ def build_caption(photos: list[dict], config: dict) -> str | None:
     text = (config.get("caption_text") or "").strip()
     link = (config.get("caption_url") or "").strip()
     if text:
-        sig = html.escape(text)
+        sig = f"<b>{html.escape(text)}</b>"
         if link:
             sig = f'<a href="{html.escape(link, quote=True)}">{sig}</a>'
         parts.append(sig)
