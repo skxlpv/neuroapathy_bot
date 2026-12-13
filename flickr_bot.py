@@ -42,39 +42,40 @@ load_dotenv()
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s", level=logging.INFO
 )
-log = logging.getLogger("flickr-bot")
+log = logging.getLogger("unsplash-bot")
 
 # httpx logs every request URL at INFO level, and Telegram URLs contain the bot token.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 BASE_DIR = Path(__file__).parent
-CONFIG_PATH = BASE_DIR / "flickr_config.json"  # ONLY the first-run seed; the live config is in Redis
-LOCAL_SEEN_PATH = BASE_DIR / "flickr_seen_ids.json"  # used only without Upstash
-LOCAL_SETTINGS_PATH = BASE_DIR / "flickr_settings.json"  # used only without Upstash
-LOCAL_CONFIG_PATH = BASE_DIR / "flickr_config_live.json"  # used only without Upstash
+CONFIG_PATH = BASE_DIR / "unsplash_config.json"  # first-run seed; live config is in Redis
+LOCAL_SEEN_PATH = BASE_DIR / "unsplash_seen_ids.json"
+LOCAL_SETTINGS_PATH = BASE_DIR / "unsplash_settings.json"
+LOCAL_CONFIG_PATH = BASE_DIR / "unsplash_config_live.json"
+LOCAL_TOPICS_PATH = BASE_DIR / "unsplash_topics_cache.json"
 YUNET_MODEL_PATH = BASE_DIR / "models" / "face_detection_yunet_2023mar.onnx"
 YUNET_MODEL_URLS = [
     "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
     "https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx",
 ]
 
-OPENVERSE_IMAGES_URL = "https://api.openverse.org/v1/images/"
-FLICKR_PUBLIC_FEED_URL = "https://www.flickr.com/services/feeds/photos_public.gne"
-FLICKR_API_URL = "https://www.flickr.com/services/rest/"
-# Free key from flickr.com/services/apps/create/apply - enables popularity-ranked search
-FLICKR_API_KEY = os.getenv("FLICKR_API_KEY", "").strip()
-HTTP_HEADERS = {"User-Agent": "TelegramWeirdcoreBot/1.0"}
+UNSPLASH_RANDOM_URL = "https://api.unsplash.com/photos/random"
+UNSPLASH_TOPICS_URL = "https://api.unsplash.com/topics"
+UNSPLASH_ACCESS_KEY = (
+    os.getenv("UNSPLASH_ACCESS_KEY") or os.getenv("API_ACCESS_KEY") or ""
+).strip()
+UNSPLASH_HEADERS = {"Authorization": f"Client-ID {UNSPLASH_ACCESS_KEY}"}
+UTM = "utm_source=telegram_image_bot&utm_medium=referral"
+HTTP_HEADERS = {"User-Agent": "TelegramImageBot/1.0"}
 
 CAPTION_LIMIT = 1024  # Telegram caption limit
 MAX_TELEGRAM_PHOTO_BYTES = 10 * 1024 * 1024
-# Uploading an album of 5 photos is slow; PTB's default 5 s timeouts are far too short
 SEND_TIMEOUTS = {"read_timeout": 60, "write_timeout": 120, "connect_timeout": 15, "pool_timeout": 15}
 YUNET_INPUT_SIZE = 640
 
 # ---------- access control ----------
 
-# The ONLY Telegram user who can use or control the bot.
 OWNER_ID = int(os.getenv("OWNER_ID", "762760360"))
 
 
@@ -86,7 +87,6 @@ def normalize_channel_id(value) -> int:
 
 
 _raw_allowed_channel = os.getenv("ALLOWED_CHANNEL_ID", "").strip()
-# If set, the bot refuses to connect to (and leaves) any other channel.
 ALLOWED_CHANNEL: int | None = (
     normalize_channel_id(_raw_allowed_channel) if _raw_allowed_channel else None
 )
@@ -95,32 +95,24 @@ _detector_lock = threading.Lock()
 _yunet_detector = None
 _yunet_failed = False
 
-# Serialises batches so a manual "Send now" can't overlap a scheduled one
 POST_LOCK = asyncio.Lock()
-
-# Buffers unused results from 20-item Openverse pages so we stay well under the API limits
 _candidate_buffer: list[dict] = []
 
 
 class RateLimited(Exception):
-    """Rate limit hit on Openverse or Flickr."""
-
-    def __init__(self, retry_after: int | None = None):
-        super().__init__("Rate limit reached")
-        self.retry_after = retry_after
+    """Unsplash says we're out of requests for this hour."""
 
 
 _pause_until: datetime | None = None
 
 
-def pause_for_rate_limit(config: dict, retry_after: int | None = None) -> datetime:
+def pause_until_next_hour(config: dict) -> datetime:
     global _pause_until
-    seconds = (
-        retry_after
-        if retry_after and retry_after > 0
-        else int(config.get("rate_limit_pause_seconds", 180))
+    minute = int(config.get("rate_limit_resume_minute", 1))
+    next_hour = datetime.now().replace(minute=0, second=0, microsecond=0) + timedelta(
+        hours=1
     )
-    _pause_until = datetime.now() + timedelta(seconds=seconds)
+    _pause_until = next_hour + timedelta(minutes=minute)
     return _pause_until
 
 
@@ -131,7 +123,7 @@ def paused_until() -> datetime | None:
     return _pause_until
 
 
-# ---------- storage: Upstash Redis (REST) with a local-file fallback ----------
+# ---------- storage: Upstash Redis (REST) with local-file fallback ----------
 
 def _read_json(path: Path, default):
     if path.exists():
@@ -140,13 +132,13 @@ def _read_json(path: Path, default):
 
 
 class Store:
-    """Keeps the posted-photo IDs and the bot's settings (channel, on/off, batch size,
-    interval). With UPSTASH_REDIS_REST_URL/TOKEN set they live in Redis, so they survive
-    restarts and redeploys. Without them it falls back to local JSON files."""
+    """Stores seen IDs, settings, config, and topic cache in Upstash Redis (or local JSON)."""
 
-    SEEN_KEY = "flickrbot:seen"
-    SETTINGS_KEY = "flickrbot:settings"
-    CONFIG_KEY = "flickrbot:config"
+    SEEN_KEY = "unsplashbot:seen"
+    SETTINGS_KEY = "unsplashbot:settings"
+    CONFIG_KEY = "unsplashbot:config"
+    TOPICS_KEY = "unsplashbot:topics"
+    SCHED_LOCK_KEY = "unsplashbot:sched_lock"
 
     def __init__(self) -> None:
         self.url = os.getenv("UPSTASH_REDIS_REST_URL", "").rstrip("/")
@@ -173,7 +165,24 @@ class Store:
             raise RuntimeError(f"Upstash error: {data['error']}")
         return data.get("result")
 
-    # settings
+    def acquire_schedule_slot(self, cooldown_seconds: int) -> bool:
+        """Prevent two Render instances (or a quick restart) from double-posting."""
+        if not self.remote:
+            return True
+        return (
+            self._cmd(
+                "SET", self.SCHED_LOCK_KEY, "1", "NX", "EX", max(10, cooldown_seconds)
+            )
+            == "OK"
+        )
+
+    def release_schedule_slot(self) -> None:
+        if self.remote:
+            try:
+                self._cmd("DEL", self.SCHED_LOCK_KEY)
+            except Exception:
+                pass
+
     def get_settings(self) -> dict:
         if self.remote:
             raw = self._cmd("GET", self.SETTINGS_KEY)
@@ -193,9 +202,7 @@ class Store:
             LOCAL_SETTINGS_PATH.write_text(json.dumps(settings), encoding="utf-8")
         return settings
 
-    # config: every tunable (topics, filters, batch size, interval, ...)
     def load_all(self) -> tuple[dict | None, dict]:
-        """Config and settings in ONE Redis command. The config is None if it was never saved."""
         if self.remote:
             raw_config, raw_settings = self._cmd("MGET", self.CONFIG_KEY, self.SETTINGS_KEY)
         else:
@@ -217,7 +224,7 @@ class Store:
                 if not isinstance(config, dict):
                     raise ValueError("config is not a JSON object")
             except ValueError:
-                log.error("The config stored in Redis is not valid JSON - using defaults")
+                log.error("Stored config is not valid JSON - using defaults")
                 config = {}
         settings = json.loads(raw_settings) if raw_settings else {}
         return config, settings
@@ -229,7 +236,19 @@ class Store:
         else:
             LOCAL_CONFIG_PATH.write_text(text, encoding="utf-8")
 
-    # posted-photo IDs
+    def get_topics_cache(self) -> dict:
+        if self.remote:
+            raw = self._cmd("GET", self.TOPICS_KEY)
+            return json.loads(raw) if raw else {}
+        return _read_json(LOCAL_TOPICS_PATH, {})
+
+    def set_topics_cache(self, cache: dict) -> None:
+        text = json.dumps(cache)
+        if self.remote:
+            self._cmd("SET", self.TOPICS_KEY, text)
+        else:
+            LOCAL_TOPICS_PATH.write_text(text, encoding="utf-8")
+
     def which_seen(self, ids: list[str]) -> set[str]:
         if not ids:
             return set()
@@ -257,11 +276,17 @@ STORE = Store()
 DEFAULT_CONFIG: dict = json.loads(
     """
 {
-  "batch_size": 5,
+  "batch_size": 1,
   "batch_interval_minutes": 15,
-  "rate_limit_pause_seconds": 180,
-  "max_fetch_attempts": 15,
-  "queries_per_batch": 2,
+  "rate_limit_resume_minute": 1,
+  "fetch_multiplier": 15,
+  "max_fetch_attempts": 4,
+  "track_downloads": false,
+
+  "random": true,
+  "topics": ["film", "experimental", "textures-patterns", "arts-culture"],
+  "collections": [],
+
   "query_groups": {
     "surreal_dreamy": [
       "surreal photography",
@@ -308,123 +333,79 @@ DEFAULT_CONFIG: dict = json.loads(
       "optimistic"
     ]
   },
-  "prefer_words": [],
-  "primary_topic_weight": 0.75,
-  "primary_topics": [
-    "dreamcore"
-  ],
-  "similar_topics": [
-    "motion blur",
-    "dreamlike",
-    "optimistic"
-  ],
-  "openverse_sources": [
-    "flickr"
-  ],
-  "fallback_all_openverse_sources": true,
-  "use_flickr_public_feed": false,
-  "max_search_pages": 12,
-  "use_flickr_api": true,
-  "flickr_sort": "interestingness-desc",
-  "flickr_licenses": "1,2,3,4,5,6,9,10",
-  "flickr_page_depth": 10,
-  "min_views": 0,
-  "openverse_size": "any",
-  "openverse_category": "photograph",
+
+  "exclude_featured": true,
+  "featured_only": false,
+  "max_views": 40000,
+  "max_downloads": 500,
+  "max_likes": null,
+  "min_views": null,
+  "min_downloads": null,
+  "min_likes": 0,
   "min_width": 1200,
   "min_height": 800,
-  "orientation": "any",
+  "require_exif_words": [],
+  "prefer_words": [],
+
   "exclude_faces": true,
   "face_min_score": 0.55,
   "remember_rejected_faces": true,
+
   "exclude_words": [
-    "person",
-    "people",
-    "man",
-    "men",
-    "woman",
-    "women",
-    "girl",
-    "boy",
-    "child",
-    "children",
-    "kid",
-    "baby",
-    "face",
-    "portrait",
-    "selfie",
-    "couple",
-    "crowd",
-    "model",
-    "human",
-    "cosplay",
-    "avatar",
-    "stock",
-    "stockphoto",
-    "wallpaper",
-    "ai",
-    "midjourney",
-    "render",
-    "3d",
-    "meme",
-    "screenshot",
-    "quote",
-    "text",
-    "wedding",
-    "bride",
-    "fashion",
-    "hdr",
-    "travel",
-    "instagood",
-    "horror",
-    "creepy",
-    "scary",
-    "uncanny",
-    "skull",
-    "skeleton",
-    "gore",
-    "blood",
-    "halloween",
-    "ghost",
-    "zombie",
-    "corpse",
-    "grave",
-    "cemetery",
-    "spider"
+    "person", "people", "man", "men", "woman", "women", "girl", "boy",
+    "child", "children", "kid", "baby", "face", "portrait", "selfie",
+    "couple", "crowd", "model", "human", "pedestrian", "tourist",
+    "walking", "silhouette", "cosplay", "avatar",
+    "stock", "stockphoto", "wallpaper", "ai", "midjourney", "render", "3d",
+    "meme", "screenshot", "quote", "text", "wedding", "bride", "fashion",
+    "hdr", "travel", "instagood", "flat lay", "minimal", "luxury",
+    "horror", "creepy", "scary", "uncanny", "skull", "skeleton",
+    "gore", "blood", "halloween", "ghost", "zombie", "corpse",
+    "grave", "cemetery", "spider"
   ],
-  "show_credit": false,
-  "caption_text": "𝙣 𝙚 𝙪 𝙧 𝙤 𝙖 𝙥 𝙖 𝙩 𝙝 𝙮",
+
+  "orientation": "any",
+  "content_filter": "high",
+  "image_size": "regular",
+  "show_credit": true,
+  "caption_text": "n e u r o a p a t h y",
   "caption_url": "https://t.me/neuroapathy"
 }
 """
 )
 
-# Checked whenever you change the config from the bot (or load it from Redis)
 CHOICES = {
-    "orientation": {"any", "landscape", "portrait", "square"},
-    "flickr_sort": {"interestingness-desc", "relevance", "date-posted-desc"},
-    "openverse_size": {"any", "small", "medium", "large"},
-    "openverse_category": {"any", "photograph", "illustration", "digitized_artwork"},
+    "orientation": {"any", "landscape", "portrait", "square", "squarish"},
+    "content_filter": {"low", "high"},
+    "image_size": {"raw", "full", "regular", "small"},
 }
 RANGES = {
     "batch_size": (1, 10),
     "batch_interval_minutes": (0.5, 1440),
-    "primary_topic_weight": (0, 1),
+    "rate_limit_resume_minute": (0, 59),
+    "fetch_multiplier": (1, 30),
+    "max_fetch_attempts": (1, 10),
     "face_min_score": (0, 1),
-    "max_fetch_attempts": (1, 40),
-    "queries_per_batch": (1, 3),
-    "flickr_page_depth": (1, 40),
-    "min_views": (0, 100_000_000),
-    "max_search_pages": (1, 12),
-    "rate_limit_pause_seconds": (5, 3600),
     "min_width": (0, 10000),
     "min_height": (0, 10000),
 }
-FLOAT_KEYS = {"batch_interval_minutes", "primary_topic_weight", "face_min_score"}
+FLOAT_KEYS = {"batch_interval_minutes", "face_min_score"}
+NULLABLE_INT_KEYS = {
+    "min_views", "max_views", "min_downloads", "max_downloads", "min_likes", "max_likes"
+}
 
 
 def validate_value(key: str, value, reference):
-    """Check/convert `value` against the type of the default, or raise ValueError."""
+    if key in NULLABLE_INT_KEYS:
+        if value is None or (isinstance(value, str) and value.strip().lower() in ("", "null", "none")):
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or float(value) != int(value):
+            raise ValueError(f"{key} expects a whole number or null")
+        ival = int(value)
+        if ival < 0:
+            raise ValueError(f"{key} must be >= 0")
+        return ival
+
     if isinstance(reference, bool):
         if not isinstance(value, bool):
             raise ValueError(f"{key} expects true or false")
@@ -457,20 +438,15 @@ def validate_value(key: str, value, reference):
         value = cleaned
     elif isinstance(reference, str):
         value = str(value).strip()
+
     if key in CHOICES and value not in CHOICES[key]:
         raise ValueError(f"{key} must be one of: {', '.join(sorted(CHOICES[key]))}")
-    if key == "flickr_licenses":
-        value = value.replace(" ", "")
-        if not re.fullmatch(r"\d{1,2}(,\d{1,2})*", value):
-            raise ValueError("flickr_licenses must be license numbers like 1,2,3,4,5,6,9,10")
     if key == "caption_url" and value and not value.startswith(("http://", "https://", "tg://")):
         raise ValueError("caption_url must start with http://, https:// or tg://")
     return value
 
 
 def seed_config() -> dict:
-    """Starting values: flickr_config.json if it exists, otherwise the built-in defaults.
-    Only used on the first run and by /resetconfig - after that Redis is the source of truth."""
     config = dict(DEFAULT_CONFIG)
     if CONFIG_PATH.exists():
         try:
@@ -484,7 +460,6 @@ def seed_config() -> dict:
 
 
 def apply_config_changes(changes: dict) -> dict:
-    """Validate `changes`, save them into the live config in storage, return the new config."""
     stored, _ = STORE.load_all()
     config = {**DEFAULT_CONFIG, **(stored or seed_config())}
     for key, value in changes.items():
@@ -496,8 +471,6 @@ def apply_config_changes(changes: dict) -> dict:
 
 
 def load_config() -> dict:
-    """The live config from Redis (+ the on/off and channel state). Called on every tick,
-    so changes made from the bot - or directly in the Upstash console - apply without a restart."""
     stored, settings = STORE.load_all()
     if stored is None:
         stored = seed_config()
@@ -519,7 +492,7 @@ def load_config() -> dict:
 
 
 def batch_size(config: dict) -> int:
-    return max(1, min(int(config.get("batch_size", 5)), 10))  # Telegram albums: max 10
+    return max(1, min(int(config.get("batch_size", 1)), 10))
 
 
 # ---------- visual face filtering ----------
@@ -610,490 +583,344 @@ def visual_face_reject_reason(image_bytes: bytes, config: dict) -> str | None:
     return None
 
 
-# ---------- keyless Flickr + Openverse fetching ----------
+# ---------- unsplash ----------
 
-def _parse_retry_after(response: requests.Response) -> int | None:
-    raw = response.headers.get("Retry-After")
-    if raw and raw.isdigit():
-        return int(raw)
-    return None
-
-
-def _pick_topic(config: dict) -> str:
-    primary = [t for t in (config.get("primary_topics") or []) if t]
-    similar = [t for t in (config.get("similar_topics") or []) if t]
-    weight = float(config.get("primary_topic_weight", 0.65))
-
-    if primary and similar:
-        return random.choice(primary) if random.random() < weight else random.choice(similar)
-    if primary:
-        return random.choice(primary)
-    if similar:
-        return random.choice(similar)
-    return "weirdcore"
-
-
-def _plan_queries(config: dict) -> list[str]:
-    """One random group per batch, then `queries_per_batch` random queries from it,
-    so a batch feels coherent and the feed as a whole keeps mixing themes."""
-    groups = {k: v for k, v in (config.get("query_groups") or {}).items() if v}
-    if not groups:
-        return [_pick_topic(config)]
-    name = random.choice(list(groups))
-    count = max(1, min(int(config.get("queries_per_batch", 2)), len(groups[name])))
-    queries = random.sample(groups[name], count)
-    log.info("Batch group '%s': %s", name, queries)
-    return queries
-
-
-def _prefer_score(item: dict, words: list[str]) -> int:
-    text = f"{item.get('title', '')} {item.get('tags', '')}".lower()
-    return sum(1 for w in words if re.search(rf"\b{re.escape(w.lower())}\b", text))
-
-
-def _normalize_openverse_item(raw: dict) -> dict:
-    tags = " ".join(
-        t.get("name", "") for t in (raw.get("tags") or []) if isinstance(t, dict)
+def _is_rate_limit(response: requests.Response) -> bool:
+    return response.status_code == 429 or (
+        response.status_code == 403 and "rate limit" in response.text.lower()
     )
-    url = raw.get("url")
-    thumb = raw.get("thumbnail")
-    urls = [u for u in (url, thumb) if u]
-    return {
-        "id": f"ov:{raw['id']}",
-        "title": raw.get("title") or "",
-        "tags": tags,
-        "author": raw.get("creator") or raw.get("source") or "Flickr",
-        "landing_url": raw.get("foreign_landing_url") or url or "",
-        "check_url": thumb or url,
-        "download_urls": urls,
-        "width": raw.get("width"),
-        "height": raw.get("height"),
-        "source": raw.get("source") or "openverse",
-    }
 
 
-def _normalize_flickr_feed_item(raw: dict) -> dict | None:
-    media = raw.get("media") if isinstance(raw.get("media"), dict) else {}
-    m_url = media.get("m")
-    if not m_url:
-        return None
+def resolve_topic_ids(slugs: list[str]) -> list[str]:
+    cache = STORE.get_topics_cache()
+    missing = [s for s in slugs if s not in cache]
+    if missing:
+        for page in (1, 2, 3):
+            response = requests.get(
+                UNSPLASH_TOPICS_URL,
+                params={"per_page": 30, "page": page},
+                headers=UNSPLASH_HEADERS,
+                timeout=15,
+            )
+            if _is_rate_limit(response):
+                raise RateLimited()
+            response.raise_for_status()
+            topics = response.json()
+            for topic in topics:
+                cache[topic["slug"]] = topic["id"]
+            if not topics or all(s in cache for s in missing):
+                break
+        for slug in missing:
+            cache.setdefault(slug, None)
+            if cache[slug] is None:
+                log.warning("Unknown Unsplash topic '%s' - ignoring it", slug)
+        STORE.set_topics_cache(cache)
 
-    link = raw.get("link") or m_url
-    match = re.search(r"/(\d+)/?$", link)
-    item_id = f"fl:{match.group(1)}" if match else f"fl:{link}"
-
-    # Upgrade Flickr _m.jpg (240px) -> _b.jpg (1024px) / _c.jpg (800px) / _z.jpg (640px)
-    if m_url.endswith("_m.jpg"):
-        base = m_url[:-6]
-        urls = [f"{base}_b.jpg", f"{base}_c.jpg", f"{base}_z.jpg", m_url]
-        check_url = f"{base}_z.jpg"
-    else:
-        urls = [m_url]
-        check_url = m_url
-
-    author_raw = raw.get("author") or ""
-    author_match = re.search(r'\("(.+?)"\)', author_raw)
-    author = author_match.group(1) if author_match else "Flickr user"
-
-    return {
-        "id": item_id,
-        "title": raw.get("title") or "",
-        "tags": raw.get("tags") or "",
-        "author": author,
-        "landing_url": link,
-        "check_url": check_url,
-        "download_urls": urls,
-        "width": None,
-        "height": None,
-        "source": "flickr_feed",
-    }
+    return [cache[s] for s in slugs if cache.get(s)]
 
 
-def _fetch_openverse(topic: str, config: dict, use_source_filter: bool = True) -> tuple[list[dict], str]:
-    page_size = 20  # Openverse anonymous tier max page_size is 20
-    max_anon_pages = 240 // page_size  # Anonymous pagination depth limit is 240 items (max page 12)
-    max_pages = max(1, min(int(config.get("max_search_pages", max_anon_pages)), max_anon_pages))
-    page = random.randint(1, max_pages)
-
-    params: dict = {
-        "q": topic,
-        "page_size": page_size,
-        "page": page,
-        "mature": "false",
-    }
-    sources = config.get("openverse_sources") or ["flickr"]
-    if use_source_filter and sources:
-        params["source"] = ",".join(sources)
-    # Optional quality filters (items without that metadata are skipped by Openverse)
-    if config.get("openverse_size", "any") != "any":
-        params["size"] = config["openverse_size"]
-    if config.get("openverse_category", "any") != "any":
-        params["category"] = config["openverse_category"]
-
-    response = requests.get(
-        OPENVERSE_IMAGES_URL, params=params, headers=HTTP_HEADERS, timeout=20
-    )
-    if response.status_code == 429:
-        raise RateLimited(_parse_retry_after(response))
-
-    # If random page exceeds available page_count or depth limit, retry page 1
-    if response.status_code in (400, 401, 404) and page > 1:
-        params["page"] = 1
-        page = 1
-        response = requests.get(
-            OPENVERSE_IMAGES_URL, params=params, headers=HTTP_HEADERS, timeout=20
-        )
-        if response.status_code == 429:
-            raise RateLimited(_parse_retry_after(response))
-
-    response.raise_for_status()
-    data = response.json()
-    page_count = int(data.get("page_count") or 0)
-    results = data.get("results") or []
-
-    if not results and page_count > 0 and page > page_count:
-        params["page"] = random.randint(1, min(page_count, max_pages))
-        page = params["page"]
-        response = requests.get(
-            OPENVERSE_IMAGES_URL, params=params, headers=HTTP_HEADERS, timeout=20
-        )
-        if response.status_code == 429:
-            raise RateLimited(_parse_retry_after(response))
-        response.raise_for_status()
-        results = response.json().get("results") or []
-
-    items = [_normalize_openverse_item(r) for r in results if r.get("url")]
-    src_label = params.get("source", "all")
-    return items, f"openverse({src_label}) query='{topic}' page={page}/{page_count or '?'}"
-
-
-def _fetch_flickr_public_feed(topic: str) -> tuple[list[dict], str]:
-    tag = topic.replace(" ", "")
-    params = {
-        "format": "json",
-        "nojsoncallback": 1,
-        "tags": tag,
-        "tagmode": "any",
-    }
-    response = requests.get(
-        FLICKR_PUBLIC_FEED_URL, params=params, headers=HTTP_HEADERS, timeout=20
-    )
-    if response.status_code == 429:
-        raise RateLimited(_parse_retry_after(response))
-    response.raise_for_status()
-
-    raw_items = response.json().get("items") or []
-    items = [
-        item for item in (_normalize_flickr_feed_item(r) for r in raw_items) if item
-    ]
-    return items, f"flickr_feed tag='{tag}'"
-
-
-def _normalize_flickr_api_item(raw: dict) -> dict | None:
-    urls = [raw[k] for k in ("url_l", "url_c", "url_z") if raw.get(k)]
-    if not urls or not raw.get("id"):
-        return None
-
-    def to_int(value):
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return None
-
-    pid, owner = raw["id"], raw.get("owner") or ""
-    return {
-        "id": f"fl:{pid}",  # same ID scheme as the public feed, so repeats are caught across sources
-        "title": raw.get("title") or "",
-        "tags": raw.get("tags") or "",
-        "author": raw.get("ownername") or "Flickr user",
-        "landing_url": f"https://www.flickr.com/photos/{owner}/{pid}",
-        "check_url": raw.get("url_z") or raw.get("url_c") or urls[0],
-        "download_urls": urls,
-        "width": to_int(raw.get("o_width")) or to_int(raw.get("width_l")),
-        "height": to_int(raw.get("o_height")) or to_int(raw.get("height_l")),
-        "views": to_int(raw.get("views")),
-        "source": "flickr_api",
-    }
-
-
-def _fetch_flickr_api(topic: str, config: dict) -> tuple[list[dict], str]:
-    """Flickr's official search, ranked by 'interestingness' (faves, comments, views): the
-    popular photos come first. Needs the free FLICKR_API_KEY; only CC / public-domain photos."""
-    depth = max(1, min(int(config.get("flickr_page_depth", 10)), 40))
-    params = {
-        "method": "flickr.photos.search",
-        "api_key": FLICKR_API_KEY,
-        "text": topic,
-        "sort": config.get("flickr_sort", "interestingness-desc"),
-        "license": config.get("flickr_licenses", "1,2,3,4,5,6,9,10"),
-        "media": "photos",
-        "content_types": 0,
-        "safe_search": 1,
-        "per_page": 100,
-        "page": random.randint(1, depth),
-        "extras": "tags,views,owner_name,license,o_dims,url_l,url_c,url_z",
-        "format": "json",
-        "nojsoncallback": 1,
-    }
-
-    for _ in range(2):  # the random page may be past the end of a short result list
-        response = requests.get(
-            FLICKR_API_URL, params=params, headers=HTTP_HEADERS, timeout=20
-        )
-        if response.status_code == 429:
-            raise RateLimited(_parse_retry_after(response))
-        response.raise_for_status()
-        data = response.json()
-        if data.get("stat") != "ok":
-            log.warning("Flickr API error %s: %s", data.get("code"), data.get("message"))
-            return [], f"flickr_api error {data.get('code')}"
-        photos = data.get("photos") or {}
-        pages = int(photos.get("pages") or 0)
-        if photos.get("photo") or not pages or params["page"] <= pages:
-            break
-        params["page"] = random.randint(1, pages)
-
-    items = [
-        item
-        for item in (_normalize_flickr_api_item(r) for r in photos.get("photo") or [])
-        if item
-    ]
-    label = f"flickr_api sort={params['sort']} query='{topic}' page={params['page']}/{pages or '?'}"
-    return items, label
-
-
-def has_excluded_words(item: dict, config: dict) -> bool:
+def has_people_or_excluded(photo: dict, config: dict) -> bool:
     words = config.get("exclude_words", [])
     if not words:
         return False
-
     text = " ".join(
-        [item.get("title", ""), item.get("tags", ""), item.get("author", "")]
+        [photo.get("alt_description") or "", photo.get("description") or ""]
+        + [tag.get("title", "") for tag in (photo.get("tags") or []) if isinstance(tag, dict)]
     ).lower()
     if not text.strip():
         return False
     return any(re.search(rf"\b{re.escape(w.lower())}\b", text) for w in words)
 
 
-def reject_reason(item: dict, config: dict) -> str | None:
-    if not item.get("download_urls"):
-        return "no image URL"
+def _prefer_score(photo: dict, words: list[str]) -> int:
+    text = " ".join(
+        [photo.get("alt_description") or "", photo.get("description") or ""]
+        + [tag.get("title", "") for tag in (photo.get("tags") or []) if isinstance(tag, dict)]
+    ).lower()
+    return sum(1 for w in words if re.search(rf"\b{re.escape(w.lower())}\b", text))
 
-    sample_url = item["download_urls"][0].lower().split("?")[0]
-    if sample_url.endswith((".svg", ".gif")):
-        return "unsupported extension"
 
-    min_views = config.get("min_views") or 0
-    if min_views and item.get("views") is not None and item["views"] < min_views:
-        return "too few views"
-
-    w, h = item.get("width"), item.get("height")
-    min_width = config.get("min_width") or 0
-    min_height = config.get("min_height") or 0
-    if w is not None and w < min_width:
+def reject_reason(photo: dict, config: dict) -> str | None:
+    w, h = photo.get("width", 0), photo.get("height", 0)
+    if w < (config.get("min_width") or 0):
         return "too narrow"
-    if h is not None and h < min_height:
+    if h < (config.get("min_height") or 0):
         return "too short"
+    if config.get("exclude_featured") and photo.get("promoted_at"):
+        return "featured by Unsplash"
+    if config.get("featured_only") and not photo.get("promoted_at"):
+        return "not featured"
 
-    orientation = (config.get("orientation") or "any").lower()
-    if orientation != "any" and w and h:
-        aspect = w / h
-        if orientation == "landscape" and aspect <= 1.05:
-            return "not landscape"
-        if orientation == "portrait" and aspect >= 0.95:
-            return "not portrait"
-        if orientation == "square" and not (0.9 <= aspect <= 1.1):
-            return "not square"
+    for stat in ("likes", "views", "downloads"):
+        value = photo.get(stat)
+        low, high = config.get(f"min_{stat}"), config.get(f"max_{stat}")
+        if value is not None and low is not None and value < low:
+            return f"too few {stat}"
+        if value is not None and high is not None and value > high:
+            return f"too many {stat}"
 
-    if has_excluded_words(item, config):
+    words = config.get("require_exif_words") or []
+    if words:
+        exif = photo.get("exif") or {}
+        text = " ".join(str(exif.get(k) or "") for k in ("make", "model", "name")).lower()
+        if not any(word.lower() in text for word in words):
+            return "camera not in list"
+
+    if has_people_or_excluded(photo, config):
         return "excluded words"
-
     return None
 
 
-def _filter_items(items: list[dict], seen_now: set[str], config: dict) -> tuple[list[dict], Counter, int]:
-    already = STORE.which_seen([it["id"] for it in items])
-    fresh = [it for it in items if it["id"] not in already and it["id"] not in seen_now]
-    good: list[dict] = []
-    rejected: Counter = Counter()
-    for it in fresh:
-        reason = reject_reason(it, config)
-        if reason:
-            rejected[reason] += 1
-        else:
-            good.append(it)
-    return good, rejected, len(fresh)
+def _pick_query(config: dict) -> tuple[str | None, str | None]:
+    groups = {k: v for k, v in (config.get("query_groups") or {}).items() if v}
+    if not groups:
+        return None, None
+    group_name = random.choice(list(groups))
+    return group_name, random.choice(groups[group_name])
 
 
-def _return_to_buffer(items: list[dict]) -> None:
-    """Candidates that were found but not needed stay available for the next search."""
+def _request_unsplash_random(params: dict, config: dict, label: str) -> list[dict]:
+    response = requests.get(
+        UNSPLASH_RANDOM_URL, params=params, headers=UNSPLASH_HEADERS, timeout=20
+    )
+    remaining = response.headers.get("X-Ratelimit-Remaining")
+    log.info(
+        "Unsplash random (%s) -> %s | requests left this hour: %s",
+        label,
+        response.status_code,
+        remaining,
+    )
+
+    if _is_rate_limit(response):
+        raise RateLimited()
+    if response.status_code == 404:
+        return []
+    response.raise_for_status()
+
+    if remaining is not None and remaining.isdigit() and int(remaining) == 0:
+        resume = pause_until_next_hour(config)
+        log.warning("Last request of the hour used - pausing until %s", resume.strftime("%H:%M"))
+
+    photos = response.json()
+    return [photos] if isinstance(photos, dict) else photos
+
+
+def _return_to_buffer(photos: list[dict]) -> None:
     global _candidate_buffer
-    _candidate_buffer = (items + _candidate_buffer)[:60]
+    _candidate_buffer = (photos + _candidate_buffer)[:40]
 
 
 def fetch_batch(
     config: dict,
-    topic_override: str | None = None,
+    topic: str | None = None,
     need: int | None = None,
     exclude_ids: set[str] | None = None,
-    attempts: int | None = None,
-) -> tuple[list[dict], int]:
-    """Search until there are enough usable candidates for `need` more photos, or until the
-    search budget (`attempts`, default max_fetch_attempts) is used up.
-    Returns (candidates, number_of_searches_used)."""
+) -> list[dict]:
     global _candidate_buffer
     wanted = need if need is not None else batch_size(config)
     candidate_limit = wanted * 4 if config.get("exclude_faces", True) else wanted
-    budget = attempts if attempts is not None else max(1, int(config.get("max_fetch_attempts", 15)))
-
-    collected: list[dict] = []
     seen_now: set[str] = set(exclude_ids or ())
+    collected: list[dict] = []
 
-    # Candidates left over from earlier searches cost no request: use them first
-    if not topic_override and _candidate_buffer:
-        already = STORE.which_seen([it["id"] for it in _candidate_buffer])
-        for it in _candidate_buffer:
-            if it["id"] not in already and it["id"] not in seen_now:
-                seen_now.add(it["id"])
-                collected.append(it)
+    # Reuse leftover filtered candidates before spending an Unsplash request
+    if not topic and _candidate_buffer:
+        already = STORE.which_seen([p["id"] for p in _candidate_buffer])
+        for photo in _candidate_buffer:
+            if photo["id"] not in already and photo["id"] not in seen_now:
+                seen_now.add(photo["id"])
+                collected.append(photo)
         _candidate_buffer = []
-        if collected:
-            log.info("Using %d buffered candidates", len(collected))
+        if len(collected) >= candidate_limit:
+            log.info("Using %d buffered Unsplash candidates", len(collected))
+            return collected[:candidate_limit]
 
-    use_flickr_feed = bool(config.get("use_flickr_public_feed", True))
-    use_api = bool(config.get("use_flickr_api", True)) and bool(FLICKR_API_KEY)
-    fallback_all = bool(config.get("fallback_all_openverse_sources", True))
-    plan = [topic_override.strip()] if topic_override else _plan_queries(config)
+    max_attempts = max(1, min(int(config.get("max_fetch_attempts", 4)), 6))
+    count = min(max(wanted * max(1, int(config.get("fetch_multiplier", 15))), 10), 30)
 
-    used = 0
-    rate_limited: RateLimited | None = None
-
-    while len(collected) < candidate_limit and used < budget:
-        attempt = used
-        topic = plan[attempt % len(plan)]
-        used += 1
-
-        try:
-            if use_api:
-                # Popularity-ranked Flickr search; Openverse only if it fails or finds nothing
-                try:
-                    items, label = _fetch_flickr_api(topic, config)
-                except requests.RequestException as err:
-                    log.warning("Flickr API request failed (%s) - using Openverse for this query", err)
-                    items, label = [], "flickr_api failed"
-                if not items:
-                    items, label = _fetch_openverse(topic, config, use_source_filter=True)
-            # Mix in Flickr's live keyless feed occasionally, otherwise use Openverse
-            elif use_flickr_feed and attempt == 0 and random.random() < 0.25:
-                items, label = _fetch_flickr_public_feed(topic)
-                if not items:
-                    items, label = _fetch_openverse(topic, config, use_source_filter=True)
-            else:
-                items, label = _fetch_openverse(topic, config, use_source_filter=True)
-                if not items and fallback_all:
-                    items, label = _fetch_openverse(topic, config, use_source_filter=False)
-        except RateLimited as err:
-            rate_limited = err
+    for _ in range(max_attempts):
+        if len(collected) >= candidate_limit:
             break
 
-        good, rejected, fresh_count = _filter_items(items, seen_now, config)
+        params: dict = {"count": count}
+        fully_random = bool(config.get("random", True)) and not topic
+
+        if topic:
+            slugs = [topic]
+            query = None
+            group_name = None
+        elif fully_random:
+            slugs = []
+            group_name, query = _pick_query(config)
+        else:
+            slugs = config.get("topics", [])
+            group_name, query = _pick_query(config)
+
+        if slugs:
+            topic_ids = resolve_topic_ids(slugs)
+            if topic and not topic_ids:
+                # If the manual arg isn't an Unsplash topic slug, search it as a query instead
+                query = topic
+            elif topic_ids:
+                params["topics"] = ",".join(topic_ids)
+
+        if config.get("collections") and not fully_random:
+            params["collections"] = ",".join(config["collections"])
+        if query:
+            params["query"] = query
+
+        orientation = config.get("orientation")
+        if orientation == "square":
+            orientation = "squarish"
+        if orientation not in (None, "", "any"):
+            params["orientation"] = orientation
+        if config.get("content_filter"):
+            params["content_filter"] = config["content_filter"]
+
+        label = (
+            f"topic={topic}"
+            if topic
+            else f"{'random' if fully_random else 'pool'}, group={group_name or '-'}, query={query or '-'}"
+        )
+        photos = _request_unsplash_random(params, config, label)
+
+        # If combining topics/collections + query was too narrow (404), retry query alone
+        if not photos and "topics" in params and "query" in params:
+            params.pop("topics", None)
+            params.pop("collections", None)
+            photos = _request_unsplash_random(params, config, f"fallback query={query}")
+
+        already = STORE.which_seen([p["id"] for p in photos])
+        fresh = [p for p in photos if p["id"] not in already and p["id"] not in seen_now]
+        rejected: Counter = Counter()
+        kept = 0
+        for photo in fresh:
+            reason = reject_reason(photo, config)
+            if reason:
+                rejected[reason] += 1
+            else:
+                seen_now.add(photo["id"])
+                collected.append(photo)
+                kept += 1
+
         log.info(
-            "Search %d/%d (%s) -> %d returned, %d new, %d kept | rejected: %s",
-            used,
-            budget,
-            label,
-            len(items),
-            fresh_count,
-            len(good),
+            "%d photos returned, %d new, %d kept | rejected: %s",
+            len(photos),
+            len(fresh),
+            kept,
             dict(rejected) or "-",
         )
-        for it in good:
-            seen_now.add(it["id"])
-            collected.append(it)
-
-    if rate_limited:
-        resume = pause_for_rate_limit(config, rate_limited.retry_after)
-        log.warning("Rate limit reached - pausing until %s", resume.strftime("%H:%M:%S"))
-        if not collected:
-            raise rate_limited
 
     random.shuffle(collected)
     prefer = config.get("prefer_words") or []
-    if prefer:  # amateur/analog signals first; the shuffled order is kept among equals
-        collected.sort(key=lambda it: -_prefer_score(it, prefer))
+    if prefer:
+        collected.sort(key=lambda p: -_prefer_score(p, prefer))
+
     if len(collected) > candidate_limit:
         extra = collected[candidate_limit:]
         collected = collected[:candidate_limit]
-        if not topic_override:
+        if not topic:
             _return_to_buffer(extra)
-    return collected, used
+    return collected
 
 
-def _download_first_working(urls: list[str]) -> bytes:
+def _download_url(url: str) -> bytes:
+    response = requests.get(url, headers=HTTP_HEADERS, timeout=30)
+    response.raise_for_status()
+    return response.content
+
+
+def _download_and_check_photo(photo: dict, config: dict) -> tuple[bytes | None, str | None]:
+    urls = photo.get("urls") or {}
+    preferred = config.get("image_size", "regular")
+
+    # Face check using lightweight 'small' URL first so we don't waste bandwidth on rejected photos
+    if HAS_CV2 and config.get("exclude_faces", True):
+        check_url = urls.get("small") or urls.get(preferred) or urls.get("regular")
+        if check_url:
+            preview_bytes = _download_url(check_url)
+            reason = visual_face_reject_reason(preview_bytes, config)
+            if reason:
+                return None, reason
+            if preferred == "small" or urls.get(preferred) == check_url:
+                if len(preview_bytes) <= MAX_TELEGRAM_PHOTO_BYTES:
+                    return preview_bytes, None
+
+    # Download preferred size (fall back down if > 10 MB Telegram photo limit)
+    order = [preferred, "regular", "small"]
+    tried_urls: set[str] = set()
     last_exc: Exception | None = None
-    for url in urls:
+    for size in order:
+        url = urls.get(size)
+        if not url or url in tried_urls:
+            continue
+        tried_urls.add(url)
         try:
-            response = requests.get(url, headers=HTTP_HEADERS, timeout=30)
-            if response.status_code == 429:
-                raise RateLimited(_parse_retry_after(response))
-            response.raise_for_status()
-            if len(response.content) <= MAX_TELEGRAM_PHOTO_BYTES:
-                return response.content
+            data = _download_url(url)
+            if len(data) <= MAX_TELEGRAM_PHOTO_BYTES:
+                return data, None
+            log.info("Unsplash %s (%s) exceeds 10 MB Telegram limit, trying smaller", photo["id"], size)
         except requests.RequestException as exc:
             last_exc = exc
-    raise last_exc or requests.RequestException("No downloadable image within 10 MB")
+
+    raise last_exc or requests.RequestException("No downloadable photo within 10 MB")
 
 
-def _download_and_check_item(item: dict, config: dict) -> tuple[bytes | None, str | None]:
-    if not (HAS_CV2 and config.get("exclude_faces", True)):
-        return _download_first_working(item["download_urls"]), None
-
-    check_url = item.get("check_url") or item["download_urls"][0]
-    preview_bytes = _download_first_working([check_url] + item["download_urls"])
-    reason = visual_face_reject_reason(preview_bytes, config)
-    if reason:
-        return None, reason
-
-    primary_url = item["download_urls"][0]
-    if primary_url == check_url:
-        return preview_bytes, None
-
+def trigger_download(photo: dict, config: dict) -> bool:
     try:
-        return _download_first_working(item["download_urls"]), None
+        response = requests.get(
+            photo["links"]["download_location"], headers=UNSPLASH_HEADERS, timeout=10
+        )
     except requests.RequestException:
-        return preview_bytes, None
+        log.warning("Could not trigger Unsplash download tracking")
+        return True
+    if _is_rate_limit(response) or response.headers.get("X-Ratelimit-Remaining") == "0":
+        resume = pause_until_next_hour(config)
+        log.warning("Hourly limit used up - pausing until %s", resume.strftime("%H:%M"))
+        return False
+    return True
 
 
-def build_caption(items: list[dict], config: dict) -> str | None:
-    """Caption for the post (the first photo carries it for albums): the signature text
-    (caption_text) linked to caption_url, plus photo credits below it if show_credit is on."""
-    head = ""
+def build_caption(photos: list[dict], config: dict) -> str | None:
+    """Format:
+    By: @author_attribution
+
+    n e u r o a p a t h y (hyperlinked)
+    """
+    parts: list[str] = []
+
+    if config.get("show_credit", True):
+        def credit(photo: dict, with_links: bool) -> str:
+            user = photo.get("user") or {}
+            handle = user.get("username") or user.get("name") or "unsplash"
+            label = html.escape(f"@{handle}")
+            profile_url = (user.get("links") or {}).get("html")
+            if with_links and profile_url:
+                sep = "&" if "?" in profile_url else "?"
+                href = html.escape(f"{profile_url}{sep}{UTM}", quote=True)
+                return f'<a href="{href}">{label}</a>'
+            return label
+
+        for with_links in (True, False):
+            authors = ", ".join(credit(p, with_links) for p in photos)
+            line = f"By: {authors}"
+            if len(line) <= CAPTION_LIMIT:
+                parts.append(line)
+                break
+
     text = (config.get("caption_text") or "").strip()
     link = (config.get("caption_url") or "").strip()
     if text:
-        head = html.escape(text)
+        sig = html.escape(text)
         if link:
-            head = f'<a href="{html.escape(link, quote=True)}">{head}</a>'
+            sig = f'<a href="{html.escape(link, quote=True)}">{sig}</a>'
+        parts.append(sig)
 
-    credit_line = ""
-    if config.get("show_credit", False):
-
-        def credit(item: dict, with_links: bool) -> str:
-            author = html.escape(str(item.get("author") or "Flickr"))
-            if with_links and item.get("landing_url"):
-                return f'<a href="{html.escape(item["landing_url"], quote=True)}">{author}</a>'
-            return author
-
-        room = CAPTION_LIMIT - len(head) - 1
-        for with_links in (True, False):
-            names = ", ".join(credit(it, with_links) for it in items)
-            candidate = f"Photos by {names}"
-            if len(candidate) <= room:
-                credit_line = candidate
-                break
-
-    caption = "\n".join(part for part in (head, credit_line) if part)
-    return caption or None
+    if not parts:
+        return None
+    caption = "\n\n".join(parts)
+    if len(caption) > CAPTION_LIMIT:
+        return parts[-1][:CAPTION_LIMIT]
+    return caption
 
 
 def _caption_kwargs(caption: str | None) -> dict:
@@ -1110,59 +937,51 @@ async def post_batch(bot, chat_id, config: dict, topic_override: str | None = No
 async def _post_batch(bot, chat_id, config: dict, topic_override: str | None) -> str:
     resume = paused_until()
     if resume:
-        log.info("Rate-limit pause until %s - skipping this batch", resume.strftime("%H:%M:%S"))
+        log.info("Rate-limit pause until %s - skipping this batch", resume.strftime("%H:%M"))
         return "paused"
 
     wanted = batch_size(config)
-    searches_left = max(1, int(config.get("max_fetch_attempts", 15)))
-    searches_used = 0
     downloaded: list[tuple[dict, bytes]] = []
-    tried: set[str] = set()  # IDs already handled in this batch, never fetched twice
+    tried: set[str] = set()
     rejected_face_ids: list[str] = []
     rejected_count = 0
-    stop = False
 
-    # Keep searching until the batch is full: every round asks only for what is still missing.
-    # It stops early only on a rate limit or when the search budget is used up.
-    while len(downloaded) < wanted and searches_left > 0 and not stop and not paused_until():
+    for _ in range(2):
+        if len(downloaded) >= wanted or paused_until():
+            break
         try:
-            candidates, used = await asyncio.to_thread(
-                fetch_batch, config, topic_override, wanted - len(downloaded), tried, searches_left
+            candidates = await asyncio.to_thread(
+                fetch_batch, config, topic_override, wanted - len(downloaded), tried
             )
         except RateLimited:
-            break  # fetch_batch already started the pause
-        searches_left -= used
-        searches_used += used
-        if not candidates and used == 0:
+            resume = pause_until_next_hour(config)
+            log.warning("Unsplash rate limit reached - pausing until %s", resume.strftime("%H:%M"))
+            break
+
+        if not candidates:
             break
 
         leftover: list[dict] = []
-        for index, item in enumerate(candidates):
+        for idx, photo in enumerate(candidates):
             if len(downloaded) >= wanted:
-                leftover = candidates[index:]
+                leftover = candidates[idx:]
                 break
-            tried.add(item["id"])
+            tried.add(photo["id"])
             try:
-                data, reject = await asyncio.to_thread(_download_and_check_item, item, config)
-            except RateLimited as err:
-                resume = pause_for_rate_limit(config, err.retry_after)
-                log.warning("CDN rate limit reached - pausing until %s", resume.strftime("%H:%M:%S"))
-                leftover = candidates[index + 1:]
-                stop = True
-                break
+                data, reject = await asyncio.to_thread(_download_and_check_photo, photo, config)
             except requests.RequestException:
-                log.warning("Failed to download %s, skipping that photo", item["id"])
+                log.warning("Failed to download %s, skipping that photo", photo["id"])
                 continue
 
             if reject:
                 rejected_count += 1
                 if config.get("remember_rejected_faces", True):
-                    rejected_face_ids.append(item["id"])
-                log.info("Dropped %s: %s", item["id"], reject)
+                    rejected_face_ids.append(photo["id"])
+                log.info("Dropped %s: %s", photo["id"], reject)
                 continue
 
             if data:
-                downloaded.append((item, data))
+                downloaded.append((photo, data))
 
         if leftover and not topic_override:
             _return_to_buffer(leftover)
@@ -1171,45 +990,40 @@ async def _post_batch(bot, chat_id, config: dict, topic_override: str | None) ->
         await asyncio.to_thread(STORE.add_seen, rejected_face_ids)
 
     if not downloaded:
-        log.info("No usable photos found after %d searches - skipping this batch", searches_used)
         return "paused" if paused_until() else "empty"
-    if len(downloaded) < wanted:
-        log.warning(
-            "Only %d of %d photos found (%d searches%s) - posting what we have",
-            len(downloaded),
-            wanted,
-            searches_used,
-            ", rate limit" if paused_until() else "",
-        )
 
-    used_items = [it for it, _ in downloaded]
-    used_ids = [it["id"] for it in used_items]
-    caption = build_caption(used_items, config)
-    photos = [data for _, data in downloaded]
+    used_photos = [p for p, _ in downloaded]
+    used_ids = [p["id"] for p in used_photos]
+    caption = build_caption(used_photos, config)
 
     try:
-        if len(photos) == 1:
+        if len(downloaded) == 1:
             await bot.send_photo(
-                chat_id=chat_id, photo=photos[0], **_caption_kwargs(caption), **SEND_TIMEOUTS
+                chat_id=chat_id,
+                photo=downloaded[0][1],
+                **_caption_kwargs(caption),
+                **SEND_TIMEOUTS,
             )
         else:
             media = [
                 InputMediaPhoto(media=data, **(_caption_kwargs(caption) if i == 0 else {}))
-                for i, data in enumerate(photos)
+                for i, (_, data) in enumerate(downloaded)
             ]
             await bot.send_media_group(chat_id=chat_id, media=media, **SEND_TIMEOUTS)
     except TimedOut:
-        # Telegram may have received the batch even though its answer didn't arrive in time.
-        # Mark the photos as posted so the same batch can never be sent twice.
         await asyncio.to_thread(STORE.add_seen, used_ids)
-        log.warning("Timed out while sending - the batch may or may not have arrived")
+        log.warning("Timed out while sending - marking batch as seen to prevent duplicates")
         return "timeout"
 
     await asyncio.to_thread(STORE.add_seen, used_ids)
+    if config.get("track_downloads", False):
+        for photo in used_photos:
+            if not await asyncio.to_thread(trigger_download, photo, config):
+                break
+
     log.info(
-        "Posted %d photos (%d searches, dropped %d with faces, topic=%s)",
-        len(used_items),
-        searches_used,
+        "Posted %d photo(s) (dropped %d with faces, topic=%s)",
+        len(used_photos),
         rejected_count,
         topic_override or "auto",
     )
@@ -1218,7 +1032,6 @@ async def _post_batch(bot, chat_id, config: dict, topic_override: str | None) ->
 
 async def notify_owner(bot, text: str, bot_data: dict | None = None, key: str | None = None,
                        cooldown: int = 3600) -> None:
-    """Message the owner; with `key` set, at most once per `cooldown` seconds."""
     if bot_data is not None and key:
         if time.time() - bot_data.get(key, 0) < cooldown:
             return
@@ -1230,7 +1043,6 @@ async def notify_owner(bot, text: str, bot_data: dict | None = None, key: str | 
 
 
 async def scheduled_batch(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Runs every batch_interval_minutes. Any failure just skips this tick."""
     try:
         config = await asyncio.to_thread(load_config)
         sync_schedule(context.application, config)
@@ -1239,10 +1051,21 @@ async def scheduled_batch(context: ContextTypes.DEFAULT_TYPE) -> None:
         if not config["_channel_id"]:
             log.info("Posting is on but no channel is connected - skipping")
             return
-        await post_batch(context.bot, config["_channel_id"], config)
-    except NetworkError as err:  # includes TimedOut
+
+        cooldown = max(20, int(float(config["batch_interval_minutes"]) * 60 * 0.8))
+        got_slot = await asyncio.to_thread(STORE.acquire_schedule_slot, cooldown)
+        if not got_slot:
+            log.info("Another instance recently posted a scheduled batch - skipping")
+            return
+
+        status = await post_batch(context.bot, config["_channel_id"], config)
+        if status != "ok":
+            await asyncio.to_thread(STORE.release_schedule_slot)
+    except NetworkError as err:
+        await asyncio.to_thread(STORE.release_schedule_slot)
         log.warning("Network problem while posting (%s) - will retry on the next tick", err)
     except TelegramError as err:
+        await asyncio.to_thread(STORE.release_schedule_slot)
         log.error("Telegram error while posting: %s", err)
         await notify_owner(
             context.bot,
@@ -1252,6 +1075,7 @@ async def scheduled_batch(context: ContextTypes.DEFAULT_TYPE) -> None:
             "post_error_notice",
         )
     except Exception:
+        await asyncio.to_thread(STORE.release_schedule_slot)
         log.exception("Scheduled batch failed - will retry on the next tick")
 
 
@@ -1270,8 +1094,6 @@ def schedule_batch_job(app: Application, minutes: float, first: float = 10) -> N
 
 
 def sync_schedule(app: Application, config: dict) -> None:
-    """Re-schedule the batch job if batch_interval_minutes was changed (from the bot, a
-    config file, or the Upstash console). The next batch comes one full interval later."""
     minutes = max(0.5, float(config["batch_interval_minutes"]))
     if minutes != _scheduled_interval:
         log.info("Interval changed to %g min - rescheduling", minutes)
@@ -1281,7 +1103,6 @@ def sync_schedule(app: Application, config: dict) -> None:
 # ---------- channel connection ----------
 
 async def connect_channel(bot, raw: str | None) -> tuple[bool, str]:
-    """Verify the channel and the bot's rights, then remember it as the posting target."""
     try:
         if raw:
             raw = raw.strip()
@@ -1325,18 +1146,31 @@ async def connect_channel(bot, raw: str | None) -> tuple[bool, str]:
 
 
 async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Fires when the bot is added to / removed from a chat. Adding the bot as an admin of
-    the allowed channel (by the owner) connects it automatically; every other chat is
-    left immediately."""
     event = update.my_chat_member
     chat, new = event.chat, event.new_chat_member
     if chat.type == ChatType.PRIVATE:
         return
 
-    # The bot only works in the one channel; never stay in groups
+    # Channel direct-messages supergroups cannot be left directly in Telegram Bot API
+    if getattr(chat, "is_direct_messages", False):
+        if new.status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR):
+            by_owner = event.from_user.id == OWNER_ID
+            try:
+                full_chat = await context.bot.get_chat(chat.id)
+                parent = getattr(full_chat, "parent_chat", None)
+                allowed = ALLOWED_CHANNEL is None or (parent and parent.id == ALLOWED_CHANNEL)
+                if parent and (not by_owner or not allowed):
+                    await context.bot.leave_chat(parent.id)
+            except TelegramError as err:
+                log.warning("Could not handle direct-messages chat %s: %s", chat.id, err)
+        return
+
     if chat.type != ChatType.CHANNEL:
         if new.status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR):
-            await chat.leave()
+            try:
+                await chat.leave()
+            except TelegramError as err:
+                log.warning("Could not leave chat %s: %s", chat.id, err)
         return
 
     if new.status in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED):
@@ -1357,7 +1191,10 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     allowed = ALLOWED_CHANNEL is None or chat.id == ALLOWED_CHANNEL
     if not by_owner or not allowed:
         log.warning("Leaving channel %s (added by %s)", chat.id, event.from_user.id)
-        await chat.leave()
+        try:
+            await chat.leave()
+        except TelegramError:
+            pass
         if not by_owner:
             await notify_owner(
                 context.bot,
@@ -1395,12 +1232,12 @@ def panel_text(config: dict, notice: str | None = None) -> str:
     lines = [
         f"Posting: {'ON' if config['_enabled'] else 'OFF'}",
         f"Channel: {channel}",
-        f"Batch: {batch_size(config)} photos every {config['batch_interval_minutes']:g} min",
+        f"Batch: {batch_size(config)} photo(s) every {config['batch_interval_minutes']:g} min",
         f"Face filter: {faces}",
     ]
     resume = paused_until()
     if resume:
-        lines.append(f"Rate-limit pause until {resume:%H:%M:%S}")
+        lines.append(f"Unsplash pause until {resume:%H:%M}")
     if notice:
         lines += ["", notice]
     return "\n".join(lines)
@@ -1422,7 +1259,7 @@ def panel_keyboard(config: dict) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton("-", callback_data="bs:-1"),
-                InlineKeyboardButton(f"{batch_size(config)} photos", callback_data="noop"),
+                InlineKeyboardButton(f"{batch_size(config)} photo(s)", callback_data="noop"),
                 InlineKeyboardButton("+", callback_data="bs:1"),
             ],
             [
@@ -1436,12 +1273,11 @@ def panel_keyboard(config: dict) -> InlineKeyboardMarkup:
 
 
 async def send_now(bot, config: dict, topic: str | None) -> str:
-    """One batch right now: to the connected channel, or to the owner if none is connected."""
     chat_id = config["_channel_id"] or OWNER_ID
     try:
         status = await post_batch(bot, chat_id, config, topic)
     except requests.HTTPError as err:
-        return f"Source API error: {err}"
+        return f"Unsplash API error: {err}"
     except TelegramError as err:
         return f"Telegram error: {err.message}"
 
@@ -1450,9 +1286,9 @@ async def send_now(bot, config: dict, topic: str | None) -> str:
     resume = paused_until()
     return {
         "paused": (
-            f"Rate limit reached, resuming at {resume:%H:%M:%S}."
+            f"Unsplash limit reached, resuming at {resume:%H:%M}."
             if resume
-            else "Rate limit reached, try again soon."
+            else "Unsplash limit reached, try again later."
         ),
         "empty": "No usable new photos this time, try again.",
         "timeout": "Telegram timed out. The batch may still have arrived - check the channel.",
@@ -1485,7 +1321,7 @@ async def cmd_start_posting(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
     await asyncio.to_thread(STORE.update_settings, enabled=True)
     await update.message.reply_text(
-        f"Posting ON: {batch_size(config)} photos every {config['batch_interval_minutes']:g} min."
+        f"Posting ON: {batch_size(config)} photo(s) every {config['batch_interval_minutes']:g} min."
     )
 
 
@@ -1495,7 +1331,6 @@ async def cmd_stop_posting(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 async def cmd_send_new_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Manual batch right now. Optional topic: /send_new_image weirdcore"""
     config = await asyncio.to_thread(load_config)
     topic = " ".join(context.args).strip() if context.args else None
     await update.message.reply_text(await send_now(context.bot, config, topic))
@@ -1504,23 +1339,19 @@ async def cmd_send_new_image(update: Update, context: ContextTypes.DEFAULT_TYPE)
 HELP_TEXT = (
     "Panel: /start\n"
     "Channel: /connect, /disconnect\n"
-    "Posting: /start_posting, /stop_posting, /send_new_image [topic]\n\n"
+    "Posting: /start_posting, /stop_posting, /send_new_image [topic_or_query]\n\n"
     "Config (stored in Redis, applied on the next batch):\n"
-    "/config - the whole config as a JSON file. Edit it and send the file back to replace "
-    "the config (settings you leave out go back to their defaults)\n"
-    "/set <key> <value> - e.g. /set face_min_score 0.6, /set orientation portrait, "
-    "/set primary_topics weirdcore, liminal\n"
+    "/config - download unsplash_config.json. Edit and send back to replace.\n"
+    "/set <key> <value> - e.g. /set batch_size 1, /set face_min_score 0.6\n"
     "/add <key> <item> - add to a list, e.g. /add exclude_words selfie\n"
     "/remove <key> <item> - remove from a list\n"
     "Search queries live in groups: /add query_groups.analog_film pinhole camera, "
-    "/remove query_groups.sky_light blue hour\n"
+    "/remove query_groups.sky_light pastel sky\n"
     "/resetconfig confirm - back to the starting config"
 )
 
 
 def _parse_value(raw: str, reference):
-    """'0.6' -> 0.6, 'true' -> True, '["a","b"]' -> list, plain text -> string;
-    for list settings a comma-separated text also works."""
     try:
         value = json.loads(raw)
     except ValueError:
@@ -1540,7 +1371,7 @@ async def cmd_config(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     data = json.dumps(public, indent=2, ensure_ascii=False).encode("utf-8")
     await update.message.reply_document(
         document=data,
-        filename="flickr_config.json",
+        filename="unsplash_config.json",
         caption="Current config. Edit it and send the file back to replace the config, "
         "or use /set, /add, /remove. /help lists everything.",
     )
@@ -1571,7 +1402,6 @@ async def _edit_list(update: Update, context: ContextTypes.DEFAULT_TYPE, action:
         await update.message.reply_text(f"Usage: /{action} <key> <item>   (see /help)")
         return
     key, item = parts[1], parts[2].strip()
-    # "query_groups.<group>" edits the queries of one group (a new name creates a group)
     base_key, _, group = key.partition(".")
     reference = DEFAULT_CONFIG.get(base_key)
     if group and base_key != "query_groups":
@@ -1632,7 +1462,6 @@ async def cmd_resetconfig(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 async def on_config_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Owner sends a .json file -> it replaces the whole config (missing keys = defaults)."""
     document = update.message.document
     if document.file_size and document.file_size > 100_000:
         await update.message.reply_text("Config not changed: the file is too big.")
@@ -1665,7 +1494,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     try:
-        await query.answer()  # stop the spinner right away; real work may take a while
+        await query.answer()
     except BadRequest:
         pass
 
@@ -1711,7 +1540,6 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 def _start_health_server() -> None:
-    """Render web services must listen on $PORT; answers 200 so an uptime pinger can keep it awake."""
     raw_port = os.environ.get("PORT", "").strip()
     if not raw_port:
         return
@@ -1736,22 +1564,21 @@ def _start_health_server() -> None:
 
 
 def main() -> None:
+    if not UNSPLASH_ACCESS_KEY:
+        raise RuntimeError("Missing API_ACCESS_KEY (or UNSPLASH_ACCESS_KEY) in environment.")
+
     config = load_config()
     if config.get("exclude_faces", True) and not HAS_CV2:
         log.warning(
             "Visual face filtering is enabled, but OpenCV is not installed. "
             "Run: pip install opencv-python-headless"
         )
-    if FLICKR_API_KEY and config.get("use_flickr_api", True):
-        log.info("Flickr API: on (search ranked by %s)", config.get("flickr_sort"))
-    else:
-        log.info("Flickr API: off - using keyless Openverse search (set FLICKR_API_KEY to enable)")
     if ALLOWED_CHANNEL is not None:
         log.info("Locked to channel %s and owner %s", ALLOWED_CHANNEL, OWNER_ID)
     else:
         log.info("Locked to owner %s (any channel the owner adds the bot to)", OWNER_ID)
 
-    bot_token = os.environ.get("FLICKR_BOT_TOKEN") or os.environ["BOT_TOKEN"]
+    bot_token = os.environ.get("UNSPLASH_BOT_TOKEN") or os.environ["BOT_TOKEN"]
     app = (
         Application.builder()
         .token(bot_token)
@@ -1762,8 +1589,6 @@ def main() -> None:
         .build()
     )
 
-    # Everything below is limited to the owner, in a private chat with the bot.
-    # Messages from anyone else match no handler and are ignored.
     owner = filters.User(user_id=OWNER_ID) & filters.ChatType.PRIVATE
     app.add_handler(CommandHandler(["start", "panel", "status"], cmd_panel, filters=owner))
     app.add_handler(CommandHandler("connect", cmd_connect, filters=owner))
@@ -1780,7 +1605,7 @@ def main() -> None:
     app.add_handler(
         MessageHandler(owner & filters.Document.FileExtension("json"), on_config_file)
     )
-    app.add_handler(CallbackQueryHandler(on_button))  # owner check is inside
+    app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(
         ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER)
     )
@@ -1788,8 +1613,11 @@ def main() -> None:
     schedule_batch_job(app, float(config["batch_interval_minutes"]))
 
     _start_health_server()
-    log.info("Flickr/Openverse bot started (batch every %s min)", config["batch_interval_minutes"])
-    app.run_polling(allowed_updates=["message", "callback_query", "my_chat_member"])
+    log.info("Unsplash bot started (batch every %s min)", config["batch_interval_minutes"])
+    app.run_polling(
+        allowed_updates=["message", "callback_query", "my_chat_member"],
+        drop_pending_updates=True,
+    )
 
 
 if __name__ == "__main__":
