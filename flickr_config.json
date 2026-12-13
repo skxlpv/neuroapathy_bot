@@ -2,7 +2,7 @@
   "batch_size": 5,
   "batch_interval_minutes": 15,
   "rate_limit_pause_seconds": 180,
-  "max_fetch_attempts": 4,
+  "max_fetch_attempts": 15,
   "queries_per_batch": 2,
   "query_groups": {
     "surreal_dreamy": [
@@ -44,13 +44,13 @@
     ],
     "signature": [
       "dreamcore",
-      "avant garde",
       "aesthetic",
       "motion blur",
       "dreamlike",
       "optimistic"
     ]
   },
+  "prefer_words": [],
   "primary_topic_weight": 0.75,
   "primary_topics": [
     "dreamcore"
@@ -64,10 +64,17 @@
     "flickr"
   ],
   "fallback_all_openverse_sources": true,
-  "use_flickr_public_feed": true,
+  "use_flickr_public_feed": false,
   "max_search_pages": 12,
-  "min_width": 600,
-  "min_height": 450,
+  "use_flickr_api": true,
+  "flickr_sort": "interestingness-desc",
+  "flickr_licenses": "1,2,3,4,5,6,9,10",
+  "flickr_page_depth": 10,
+  "min_views": 0,
+  "openverse_size": "any",
+  "openverse_category": "photograph",
+  "min_width": 1200,
+  "min_height": 800,
   "orientation": "any",
   "exclude_faces": true,
   "face_min_score": 0.55,

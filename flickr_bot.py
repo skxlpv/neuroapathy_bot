@@ -61,6 +61,9 @@ YUNET_MODEL_URLS = [
 
 OPENVERSE_IMAGES_URL = "https://api.openverse.org/v1/images/"
 FLICKR_PUBLIC_FEED_URL = "https://www.flickr.com/services/feeds/photos_public.gne"
+FLICKR_API_URL = "https://www.flickr.com/services/rest/"
+# Free key from flickr.com/services/apps/create/apply - enables popularity-ranked search
+FLICKR_API_KEY = os.getenv("FLICKR_API_KEY", "").strip()
 HTTP_HEADERS = {"User-Agent": "TelegramWeirdcoreBot/1.0"}
 
 CAPTION_LIMIT = 1024  # Telegram caption limit
@@ -259,7 +262,7 @@ DEFAULT_CONFIG: dict = json.loads(
   "batch_size": 5,
   "batch_interval_minutes": 15,
   "rate_limit_pause_seconds": 180,
-  "max_fetch_attempts": 4,
+  "max_fetch_attempts": 15,
   "queries_per_batch": 2,
   "query_groups": {
     "surreal_dreamy": [
@@ -269,9 +272,7 @@ DEFAULT_CONFIG: dict = json.loads(
       "dreamy landscape",
       "ethereal",
       "overgrown interior",
-      "overgrown greenhouse",
-      "nature reclaiming building",
-      "fantasy landscape"
+      "nature reclaiming building"
     ],
     "analog_film": [
       "35mm film",
@@ -279,12 +280,7 @@ DEFAULT_CONFIG: dict = json.loads(
       "light leak",
       "expired film",
       "disposable camera",
-      "double exposure",
-      "lomography",
-      "kodak portra",
-      "cinestill",
-      "pinhole camera",
-      "film diary"
+      "double exposure"
     ],
     "sky_light": [
       "dusk sky",
@@ -298,64 +294,26 @@ DEFAULT_CONFIG: dict = json.loads(
       "pastel sky"
     ],
     "nature_details": [
-      "birds flying blur",
-      "butterfly wings",
-      "moth macro",
-      "wet moss",
-      "rock pool",
-      "tide pool",
-      "dunes",
-      "forest fog",
+      "forest",
       "wildflowers",
       "dried flowers"
     ],
-    "gardens_ruins": [
-      "hedge maze",
-      "old park mist",
-      "ruins ivy",
-      "botanical garden",
-      "overgrown garden path",
-      "greenhouse light",
-      "moss covered stones"
-    ],
     "city_windows": [
-      "night car window",
-      "empty street night",
-      "balcony view",
-      "apartment window city",
-      "rainy window",
       "city lights blur",
       "neon reflection"
     ],
     "signature": [
       "dreamcore",
-      "avant garde",
       "aesthetic",
       "motion blur",
       "dreamlike",
       "optimistic"
     ]
   },
-  "prefer_words": [
-    "analog",
-    "film",
-    "35mm",
-    "grain",
-    "diary",
-    "lomo",
-    "lomography",
-    "disposable",
-    "expired",
-    "pinhole",
-    "kodak",
-    "portra",
-    "cinestill"
-  ],
-  "primary_topic_weight": 0.65,
+  "prefer_words": [],
+  "primary_topic_weight": 0.75,
   "primary_topics": [
-    "dreamcore",
-    "avant garde",
-    "aesthetic"
+    "dreamcore"
   ],
   "similar_topics": [
     "motion blur",
@@ -366,10 +324,17 @@ DEFAULT_CONFIG: dict = json.loads(
     "flickr"
   ],
   "fallback_all_openverse_sources": true,
-  "use_flickr_public_feed": true,
+  "use_flickr_public_feed": false,
   "max_search_pages": 12,
-  "min_width": 600,
-  "min_height": 450,
+  "use_flickr_api": true,
+  "flickr_sort": "interestingness-desc",
+  "flickr_licenses": "1,2,3,4,5,6,9,10",
+  "flickr_page_depth": 10,
+  "min_views": 0,
+  "openverse_size": "any",
+  "openverse_category": "photograph",
+  "min_width": 1200,
+  "min_height": 800,
   "orientation": "any",
   "exclude_faces": true,
   "face_min_score": 0.55,
@@ -437,14 +402,21 @@ DEFAULT_CONFIG: dict = json.loads(
 )
 
 # Checked whenever you change the config from the bot (or load it from Redis)
-CHOICES = {"orientation": {"any", "landscape", "portrait", "square"}}
+CHOICES = {
+    "orientation": {"any", "landscape", "portrait", "square"},
+    "flickr_sort": {"interestingness-desc", "relevance", "date-posted-desc"},
+    "openverse_size": {"any", "small", "medium", "large"},
+    "openverse_category": {"any", "photograph", "illustration", "digitized_artwork"},
+}
 RANGES = {
     "batch_size": (1, 10),
     "batch_interval_minutes": (0.5, 1440),
     "primary_topic_weight": (0, 1),
     "face_min_score": (0, 1),
-    "max_fetch_attempts": (1, 6),
+    "max_fetch_attempts": (1, 40),
     "queries_per_batch": (1, 3),
+    "flickr_page_depth": (1, 40),
+    "min_views": (0, 100_000_000),
     "max_search_pages": (1, 12),
     "rate_limit_pause_seconds": (5, 3600),
     "min_width": (0, 10000),
@@ -489,6 +461,10 @@ def validate_value(key: str, value, reference):
         value = str(value).strip()
     if key in CHOICES and value not in CHOICES[key]:
         raise ValueError(f"{key} must be one of: {', '.join(sorted(CHOICES[key]))}")
+    if key == "flickr_licenses":
+        value = value.replace(" ", "")
+        if not re.fullmatch(r"\d{1,2}(,\d{1,2})*", value):
+            raise ValueError("flickr_licenses must be license numbers like 1,2,3,4,5,6,9,10")
     if key == "caption_url" and value and not value.startswith(("http://", "https://", "tg://")):
         raise ValueError("caption_url must start with http://, https:// or tg://")
     return value
@@ -750,6 +726,11 @@ def _fetch_openverse(topic: str, config: dict, use_source_filter: bool = True) -
     sources = config.get("openverse_sources") or ["flickr"]
     if use_source_filter and sources:
         params["source"] = ",".join(sources)
+    # Optional quality filters (items without that metadata are skipped by Openverse)
+    if config.get("openverse_size", "any") != "any":
+        params["size"] = config["openverse_size"]
+    if config.get("openverse_category", "any") != "any":
+        params["category"] = config["openverse_category"]
 
     response = requests.get(
         OPENVERSE_IMAGES_URL, params=params, headers=HTTP_HEADERS, timeout=20
@@ -810,6 +791,79 @@ def _fetch_flickr_public_feed(topic: str) -> tuple[list[dict], str]:
     return items, f"flickr_feed tag='{tag}'"
 
 
+def _normalize_flickr_api_item(raw: dict) -> dict | None:
+    urls = [raw[k] for k in ("url_l", "url_c", "url_z") if raw.get(k)]
+    if not urls or not raw.get("id"):
+        return None
+
+    def to_int(value):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    pid, owner = raw["id"], raw.get("owner") or ""
+    return {
+        "id": f"fl:{pid}",  # same ID scheme as the public feed, so repeats are caught across sources
+        "title": raw.get("title") or "",
+        "tags": raw.get("tags") or "",
+        "author": raw.get("ownername") or "Flickr user",
+        "landing_url": f"https://www.flickr.com/photos/{owner}/{pid}",
+        "check_url": raw.get("url_z") or raw.get("url_c") or urls[0],
+        "download_urls": urls,
+        "width": to_int(raw.get("o_width")) or to_int(raw.get("width_l")),
+        "height": to_int(raw.get("o_height")) or to_int(raw.get("height_l")),
+        "views": to_int(raw.get("views")),
+        "source": "flickr_api",
+    }
+
+
+def _fetch_flickr_api(topic: str, config: dict) -> tuple[list[dict], str]:
+    """Flickr's official search, ranked by 'interestingness' (faves, comments, views): the
+    popular photos come first. Needs the free FLICKR_API_KEY; only CC / public-domain photos."""
+    depth = max(1, min(int(config.get("flickr_page_depth", 10)), 40))
+    params = {
+        "method": "flickr.photos.search",
+        "api_key": FLICKR_API_KEY,
+        "text": topic,
+        "sort": config.get("flickr_sort", "interestingness-desc"),
+        "license": config.get("flickr_licenses", "1,2,3,4,5,6,9,10"),
+        "media": "photos",
+        "content_types": 0,
+        "safe_search": 1,
+        "per_page": 100,
+        "page": random.randint(1, depth),
+        "extras": "tags,views,owner_name,license,o_dims,url_l,url_c,url_z",
+        "format": "json",
+        "nojsoncallback": 1,
+    }
+
+    for _ in range(2):  # the random page may be past the end of a short result list
+        response = requests.get(
+            FLICKR_API_URL, params=params, headers=HTTP_HEADERS, timeout=20
+        )
+        if response.status_code == 429:
+            raise RateLimited(_parse_retry_after(response))
+        response.raise_for_status()
+        data = response.json()
+        if data.get("stat") != "ok":
+            log.warning("Flickr API error %s: %s", data.get("code"), data.get("message"))
+            return [], f"flickr_api error {data.get('code')}"
+        photos = data.get("photos") or {}
+        pages = int(photos.get("pages") or 0)
+        if photos.get("photo") or not pages or params["page"] <= pages:
+            break
+        params["page"] = random.randint(1, pages)
+
+    items = [
+        item
+        for item in (_normalize_flickr_api_item(r) for r in photos.get("photo") or [])
+        if item
+    ]
+    label = f"flickr_api sort={params['sort']} query='{topic}' page={params['page']}/{pages or '?'}"
+    return items, label
+
+
 def has_excluded_words(item: dict, config: dict) -> bool:
     words = config.get("exclude_words", [])
     if not words:
@@ -830,6 +884,10 @@ def reject_reason(item: dict, config: dict) -> str | None:
     sample_url = item["download_urls"][0].lower().split("?")[0]
     if sample_url.endswith((".svg", ".gif")):
         return "unsupported extension"
+
+    min_views = config.get("min_views") or 0
+    if min_views and item.get("views") is not None and item["views"] < min_views:
+        return "too few views"
 
     w, h = item.get("width"), item.get("height")
     min_width = config.get("min_width") or 0
@@ -869,74 +927,108 @@ def _filter_items(items: list[dict], seen_now: set[str], config: dict) -> tuple[
     return good, rejected, len(fresh)
 
 
-def fetch_batch(config: dict, topic_override: str | None = None) -> list[dict]:
+def _return_to_buffer(items: list[dict]) -> None:
+    """Candidates that were found but not needed stay available for the next search."""
     global _candidate_buffer
-    wanted = batch_size(config)
+    _candidate_buffer = (items + _candidate_buffer)[:60]
+
+
+def fetch_batch(
+    config: dict,
+    topic_override: str | None = None,
+    need: int | None = None,
+    exclude_ids: set[str] | None = None,
+    attempts: int | None = None,
+) -> tuple[list[dict], int]:
+    """Search until there are enough usable candidates for `need` more photos, or until the
+    search budget (`attempts`, default max_fetch_attempts) is used up.
+    Returns (candidates, number_of_searches_used)."""
+    global _candidate_buffer
+    wanted = need if need is not None else batch_size(config)
     candidate_limit = wanted * 4 if config.get("exclude_faces", True) else wanted
-
-    # Reuse buffered candidates on automatic ticks to minimize API calls
-    if not topic_override:
-        if _candidate_buffer:
-            already = STORE.which_seen([it["id"] for it in _candidate_buffer])
-            _candidate_buffer = [it for it in _candidate_buffer if it["id"] not in already]
-        if len(_candidate_buffer) >= candidate_limit:
-            picked = _candidate_buffer[:candidate_limit]
-            _candidate_buffer = _candidate_buffer[candidate_limit:]
-            log.info(
-                "Using %d buffered candidates (%d remaining in buffer)",
-                len(picked),
-                len(_candidate_buffer),
-            )
-            return picked
-
-    max_attempts = max(1, min(int(config.get("max_fetch_attempts", 4)), 6))
-    use_flickr_feed = bool(config.get("use_flickr_public_feed", True))
-    fallback_all = bool(config.get("fallback_all_openverse_sources", True))
+    budget = attempts if attempts is not None else max(1, int(config.get("max_fetch_attempts", 15)))
 
     collected: list[dict] = []
-    seen_now: set[str] = set()
+    seen_now: set[str] = set(exclude_ids or ())
 
+    # Candidates left over from earlier searches cost no request: use them first
+    if not topic_override and _candidate_buffer:
+        already = STORE.which_seen([it["id"] for it in _candidate_buffer])
+        for it in _candidate_buffer:
+            if it["id"] not in already and it["id"] not in seen_now:
+                seen_now.add(it["id"])
+                collected.append(it)
+        _candidate_buffer = []
+        if collected:
+            log.info("Using %d buffered candidates", len(collected))
+
+    use_flickr_feed = bool(config.get("use_flickr_public_feed", True))
+    use_api = bool(config.get("use_flickr_api", True)) and bool(FLICKR_API_KEY)
+    fallback_all = bool(config.get("fallback_all_openverse_sources", True))
     plan = [topic_override.strip()] if topic_override else _plan_queries(config)
 
-    for attempt in range(max_attempts):
-        topic = plan[attempt % len(plan)]
+    used = 0
+    rate_limited: RateLimited | None = None
 
-        # Mix in Flickr's live keyless feed occasionally, otherwise use Openverse
-        if use_flickr_feed and attempt == 0 and random.random() < 0.25:
-            items, label = _fetch_flickr_public_feed(topic)
-            if not items:
+    while len(collected) < candidate_limit and used < budget:
+        attempt = used
+        topic = plan[attempt % len(plan)]
+        used += 1
+
+        try:
+            if use_api:
+                # Popularity-ranked Flickr search; Openverse only if it fails or finds nothing
+                try:
+                    items, label = _fetch_flickr_api(topic, config)
+                except requests.RequestException as err:
+                    log.warning("Flickr API request failed (%s) - using Openverse for this query", err)
+                    items, label = [], "flickr_api failed"
+                if not items:
+                    items, label = _fetch_openverse(topic, config, use_source_filter=True)
+            # Mix in Flickr's live keyless feed occasionally, otherwise use Openverse
+            elif use_flickr_feed and attempt == 0 and random.random() < 0.25:
+                items, label = _fetch_flickr_public_feed(topic)
+                if not items:
+                    items, label = _fetch_openverse(topic, config, use_source_filter=True)
+            else:
                 items, label = _fetch_openverse(topic, config, use_source_filter=True)
-        else:
-            items, label = _fetch_openverse(topic, config, use_source_filter=True)
-            if not items and fallback_all:
-                items, label = _fetch_openverse(topic, config, use_source_filter=False)
+                if not items and fallback_all:
+                    items, label = _fetch_openverse(topic, config, use_source_filter=False)
+        except RateLimited as err:
+            rate_limited = err
+            break
 
         good, rejected, fresh_count = _filter_items(items, seen_now, config)
         log.info(
-            "Search (%s) -> %d returned, %d new, %d kept | rejected: %s",
+            "Search %d/%d (%s) -> %d returned, %d new, %d kept | rejected: %s",
+            used,
+            budget,
             label,
             len(items),
             fresh_count,
             len(good),
             dict(rejected) or "-",
         )
-
         for it in good:
             seen_now.add(it["id"])
             collected.append(it)
 
-        if len(collected) >= candidate_limit:
-            break
+    if rate_limited:
+        resume = pause_for_rate_limit(config, rate_limited.retry_after)
+        log.warning("Rate limit reached - pausing until %s", resume.strftime("%H:%M:%S"))
+        if not collected:
+            raise rate_limited
 
     random.shuffle(collected)
     prefer = config.get("prefer_words") or []
     if prefer:  # amateur/analog signals first; the shuffled order is kept among equals
         collected.sort(key=lambda it: -_prefer_score(it, prefer))
-    if not topic_override and len(collected) > candidate_limit:
-        _candidate_buffer = (_candidate_buffer + collected[candidate_limit:])[-60:]
-        return collected[:candidate_limit]
-
-    return collected
+    if len(collected) > candidate_limit:
+        extra = collected[candidate_limit:]
+        collected = collected[:candidate_limit]
+        if not topic_override:
+            _return_to_buffer(extra)
+    return collected, used
 
 
 def _download_first_working(urls: list[str]) -> bytes:
@@ -1045,56 +1137,78 @@ async def _post_batch(bot, chat_id, config: dict, topic_override: str | None) ->
         log.info("Rate-limit pause until %s - skipping this batch", resume.strftime("%H:%M:%S"))
         return "paused"
 
-    try:
-        candidates = await asyncio.to_thread(fetch_batch, config, topic_override)
-    except RateLimited as err:
-        resume = pause_for_rate_limit(config, err.retry_after)
-        log.warning("Rate limit reached - pausing until %s", resume.strftime("%H:%M:%S"))
-        return "paused"
-
-    if not candidates:
-        log.info("No usable new photos in this fetch - skipping this batch")
-        return "empty"
-
     wanted = batch_size(config)
+    searches_left = max(1, int(config.get("max_fetch_attempts", 15)))
+    searches_used = 0
     downloaded: list[tuple[dict, bytes]] = []
+    tried: set[str] = set()  # IDs already handled in this batch, never fetched twice
     rejected_face_ids: list[str] = []
     rejected_count = 0
+    stop = False
 
-    for item in candidates:
-        if len(downloaded) >= wanted:
-            break
+    # Keep searching until the batch is full: every round asks only for what is still missing.
+    # It stops early only on a rate limit or when the search budget is used up.
+    while len(downloaded) < wanted and searches_left > 0 and not stop and not paused_until():
         try:
-            data, reject = await asyncio.to_thread(_download_and_check_item, item, config)
-        except RateLimited as err:
-            resume = pause_for_rate_limit(config, err.retry_after)
-            log.warning("CDN rate limit reached - pausing until %s", resume.strftime("%H:%M:%S"))
+            candidates, used = await asyncio.to_thread(
+                fetch_batch, config, topic_override, wanted - len(downloaded), tried, searches_left
+            )
+        except RateLimited:
+            break  # fetch_batch already started the pause
+        searches_left -= used
+        searches_used += used
+        if not candidates and used == 0:
             break
-        except requests.RequestException:
-            log.warning("Failed to download %s, skipping that photo", item["id"])
-            continue
 
-        if reject:
-            rejected_count += 1
-            if config.get("remember_rejected_faces", True):
-                rejected_face_ids.append(item["id"])
-            log.info("Dropped %s: %s", item["id"], reject)
-            continue
+        leftover: list[dict] = []
+        for index, item in enumerate(candidates):
+            if len(downloaded) >= wanted:
+                leftover = candidates[index:]
+                break
+            tried.add(item["id"])
+            try:
+                data, reject = await asyncio.to_thread(_download_and_check_item, item, config)
+            except RateLimited as err:
+                resume = pause_for_rate_limit(config, err.retry_after)
+                log.warning("CDN rate limit reached - pausing until %s", resume.strftime("%H:%M:%S"))
+                leftover = candidates[index + 1:]
+                stop = True
+                break
+            except requests.RequestException:
+                log.warning("Failed to download %s, skipping that photo", item["id"])
+                continue
 
-        if data:
-            downloaded.append((item, data))
+            if reject:
+                rejected_count += 1
+                if config.get("remember_rejected_faces", True):
+                    rejected_face_ids.append(item["id"])
+                log.info("Dropped %s: %s", item["id"], reject)
+                continue
+
+            if data:
+                downloaded.append((item, data))
+
+        if leftover and not topic_override:
+            _return_to_buffer(leftover)
 
     if rejected_face_ids:
         await asyncio.to_thread(STORE.add_seen, rejected_face_ids)
 
     if not downloaded:
-        if paused_until():
-            return "paused"
-        return "empty"
+        log.info("No usable photos found after %d searches - skipping this batch", searches_used)
+        return "paused" if paused_until() else "empty"
+    if len(downloaded) < wanted:
+        log.warning(
+            "Only %d of %d photos found (%d searches%s) - posting what we have",
+            len(downloaded),
+            wanted,
+            searches_used,
+            ", rate limit" if paused_until() else "",
+        )
 
-    used = [it for it, _ in downloaded]
-    used_ids = [it["id"] for it in used]
-    caption = build_caption(used, config)
+    used_items = [it for it, _ in downloaded]
+    used_ids = [it["id"] for it in used_items]
+    caption = build_caption(used_items, config)
     photos = [await asyncio.to_thread(_shrink_for_telegram, data) for _, data in downloaded]
 
     try:
@@ -1117,8 +1231,9 @@ async def _post_batch(bot, chat_id, config: dict, topic_override: str | None) ->
 
     await asyncio.to_thread(STORE.add_seen, used_ids)
     log.info(
-        "Posted %d photos (dropped %d with faces, topic=%s)",
-        len(used),
+        "Posted %d photos (%d searches, dropped %d with faces, topic=%s)",
+        len(used_items),
+        searches_used,
         rejected_count,
         topic_override or "auto",
     )
@@ -1651,6 +1766,10 @@ def main() -> None:
             "Visual face filtering is enabled, but OpenCV is not installed. "
             "Run: pip install opencv-python-headless"
         )
+    if FLICKR_API_KEY and config.get("use_flickr_api", True):
+        log.info("Flickr API: on (search ranked by %s)", config.get("flickr_sort"))
+    else:
+        log.info("Flickr API: off - using keyless Openverse search (set FLICKR_API_KEY to enable)")
     if ALLOWED_CHANNEL is not None:
         log.info("Locked to channel %s and owner %s", ALLOWED_CHANNEL, OWNER_ID)
     else:
